@@ -26,9 +26,10 @@ export function filterAndFormatCandidates({
   limit,
   backendMayHaveMore = false,
   extraMetadata = {},
+  entries = [],
+  seen = new Set(),
+  deferPartial = false,
 }) {
-  const entries = [];
-  const seen = new Set();
   let exceededLimit = false;
 
   for (const cand of candidates) {
@@ -39,17 +40,17 @@ export function filterAndFormatCandidates({
     // 1. 必须在指定搜索目录内（且不是搜索目录本身）
     if (!isPathInsideOrEqual(searchRoot, fullPath)) continue;
     const relSearch = path.relative(searchRoot, fullPath);
-    if (!relSearch || relSearch === "" || relSearch.startsWith("..") || path.isAbsolute(relSearch)) continue;
+    if (!relSearch) continue;
 
     // 2. 默认不得越出工作区
     if (!allowExternalPaths && !isPathInsideOrEqual(workspaceDir, fullPath)) continue;
 
     // 3. 相对搜索根的 glob 精确匹配
     const relPosix = relSearch.split(path.sep).join("/");
-    if (!matcher.test(relPosix)) continue;
+    if (matcher && !matcher.test(relPosix)) continue;
 
     // 4. 排除目录段（显式点名豁免）
-    if (hasExcludedDirSegment(relPosix, excludeDirs, matcher.literalSegments)) continue;
+    if (hasExcludedDirSegment(relPosix, excludeDirs, matcher?.literalSegments)) continue;
 
     // 5. 磁盘存在性 + 类型
     let st;
@@ -87,6 +88,8 @@ export function filterAndFormatCandidates({
     }
   }
 
+  // 等最后一页再构造输出，避免每页重新复制前面的所有结果。
+  if (deferPartial && backendMayHaveMore && entries.length < limit) return null;
   const finalEntries = entries.slice(0, limit);
   const truncated = exceededLimit || (backendMayHaveMore && finalEntries.length >= limit && limit > 0);
   const output = finalEntries.map((e) => ({ path: e.path, type: e.type }));

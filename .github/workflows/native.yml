@@ -1,0 +1,16 @@
+name: Native search
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+      - run: rustup default stable
+      - run: npm run test:native
+      - run: npm test

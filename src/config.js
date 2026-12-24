@@ -1,4 +1,4 @@
-const VALID_BACKENDS = new Set(["auto", "http", "es"]);
+const VALID_BACKENDS = new Set(["auto", "http", "es", "native", "ipc"]);
 const VALID_FALLBACKS = new Set(["builtin", "fast-walk", "error"]);
 
 export const DEFAULTS = Object.freeze({

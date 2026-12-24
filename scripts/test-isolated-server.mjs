@@ -6,6 +6,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { nativeAvailable } from "../src/backends/native.js";
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OPENCODE_RES_DIR = "C:/Users/lilixxs/AppData/Local/Programs/@openchamberelectron/resources/opencode-server";
@@ -330,6 +331,16 @@ async function main() {
   );
 
   const scenarios = [
+    ...(process.argv.includes("--live-ipc") ? [{
+      key: "rust-ipc",
+      options: {backend: "auto", fallback: "error", maxResults: 50},
+      expectBackend: "ipc",
+    }] : []),
+    ...(nativeAvailable() ? [{
+      key: "rust-native",
+      options: {backend: "native", fallback: "error", maxResults: 50},
+      expectBackend: "native",
+    }] : []),
     {
       key: "es-mock-server",
       options: {
@@ -478,7 +489,8 @@ async function main() {
         stData.checks.grepIsBuiltin === true &&
         stData.checks.outsidePathRejected === true &&
         rpcOut?.ok === true &&
-        rpcBackend === sc.expectBackend &&
+          rpcBackend === sc.expectBackend &&
+          (sc.key !== "rust-ipc" || rpcOut.registered.count === 2) &&
         zeroModelTurns === true &&
         allReturnedInsideWorkspace === true &&
         noLeakInRpc === true &&

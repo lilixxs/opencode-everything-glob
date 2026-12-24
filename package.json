@@ -1,7 +1,7 @@
 {
   "name": "opencode-everything-glob",
   "version": "0.1.0",
-  "description": "Thin OpenCode V2 plugin replacing built-in glob with Everything (HTTP Server or es.exe); keeps grep untouched.",
+  "description": "Windows glob search for OpenCode V2 with Rust and Everything.",
   "type": "module",
   "main": "./index.js",
   "repository": {
@@ -26,13 +26,24 @@
   "files": [
     "index.js",
     "src",
+    "native/src",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "scripts/cargo.mjs",
+    "scripts/bench-native.mjs",
+    "scripts/bench-ipc.mjs",
     "README.md"
   ],
   "scripts": {
+    "build:native": "node scripts/cargo.mjs build",
+    "bench:native": "node scripts/bench-native.mjs",
+    "bench:ipc": "node scripts/bench-ipc.mjs",
+    "test:native": "npm run build:native && node scripts/cargo.mjs test && node --test test/native*.test.js",
     "test": "node --test test/*.test.js",
     "test:isolated": "node scripts/test-isolated-server.mjs"
   },
   "license": "MIT",
+  "os": ["win32"],
   "engines": {
     "node": ">=22.18.0"
   }

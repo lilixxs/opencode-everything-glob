@@ -26,8 +26,16 @@ function escapeEverythingTermChars(s) {
  * - 目录范围过滤沿用 es.exe 官方 -path 实现方式：带尾部分隔符的引号完整路径 "<root>\\"（1.4/1.5 通用，含路径分隔符自动按全路径匹配）
  * - 文件名粗筛取花括号展开后最后一段通配模式（转为 Everything 通配语法；含字符组 [] 等复杂语法时省略文件名粗筛，避免误杀）
  */
-export function buildEverythingQuery(pattern, searchRoot) {
-  const winRoot = path.resolve(searchRoot).replace(/\//g, "\\");
+export function buildEverythingQuery(pattern, searchRoot, narrow = false) {
+  // IPC 可按固定目录前缀缩小索引范围。花括号可能跨段，遇到它时保留原范围。
+  const prefix = [];
+  if (narrow && !/[{}\\]/.test(pattern)) {
+    for (const part of pattern.split("/").slice(0, -1)) {
+      if (!part || part === "." || part === ".." || /[*?\[\]:"]/.test(part)) break;
+      prefix.push(part);
+    }
+  }
+  const winRoot = path.resolve(searchRoot, ...prefix).replace(/\//g, "\\");
   const rootWithSep = winRoot.endsWith("\\") ? winRoot : winRoot + "\\";
   // Windows 文件名/目录名不允许包含双引号，路径内部不会出现裸引号
   const scope = `"${rootWithSep}"`;

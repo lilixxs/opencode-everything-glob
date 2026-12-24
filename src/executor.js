@@ -2,13 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { compileGlob, GlobPatternError } from "./glob.js";
+import { compileGlob, expandBraces, GlobPatternError } from "./glob.js";
+import { nativeAvailable } from "./backends/native.js";
+import { runNative } from "./native-queue.js";
 import { searchEverythingHttp } from "./backends/http.js";
 import { searchEverythingEs } from "./backends/es.js";
 import { buildEverythingQuery, computeBackendFetchCount } from "./query.js";
 import { loadGitignoreRules } from "./ignore.js";
 import { filterAndFormatCandidates } from "./filter.js";
-import { searchFastWalk } from "./walk.js";
+import { isExcludedDirName, searchFastWalk } from "./walk.js";
 import { briefError, createDeadline, isPathInsideOrEqual, safeRealpath } from "./util.js";
 
 /** 标记本插件的 execute 函数，防止在异常注册器/测试中把自身误当作内置 glob 捕获。 */
@@ -59,7 +61,33 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
     };
   }
 
-  async function runOneBackend(name, { query, fetchCount, signal, timeoutMs }) {
+  async function runOneBackend(name, { query, root, fetchCount, signal, timeoutMs, filter }) {
+    if (name === "ipc") {
+      // 只保留精筛命中项和当前页。排除目录可能占满若干整页。
+      const entries = [], seen = new Set();
+      let offset = 0, size = Math.min(fetchCount, 1024), retainedBytes = 0;
+      for (;;) {
+        signal.throwIfAborted();
+        const ipc = { text: query, instance: cfg.esInstance, maxBytes: cfg.maxOutputBytes, timeoutMs, offset };
+        const page = await runNative({request: {root, limit: size, ipc}, signal, timeoutMs, maxOutputBytes: cfg.maxOutputBytes});
+        signal.throwIfAborted();
+        if (filter.searchRoot !== root) {
+          for (const item of page.items) item.fullPath = path.join(filter.searchRoot, path.relative(root, item.fullPath));
+        }
+        const previous = entries.length;
+        const formatted = filterAndFormatCandidates({ ...filter, entries, seen, deferPartial: true, candidates: page.items,
+          backendMayHaveMore: page.truncated, extraMetadata: { backend: "ipc" } });
+        for (let i = previous; i < entries.length; i++) {
+          retainedBytes += Buffer.byteLength(entries[i].path) + 1;
+          if (retainedBytes > cfg.maxOutputBytes) throw new Error("IPC results exceeded maxOutputBytes");
+        }
+        if (formatted) return { backendName: "ipc", formatted };
+        const consumed = page.items.length + page.skipped;
+        if (!consumed || consumed > size) throw new Error("Invalid Everything IPC page size");
+        offset += consumed;
+        size = Math.min(size * 2, 1024);
+      }
+    }
     if (name === "http") {
       return {
         ...(await searchEverythingHttp({
@@ -87,16 +115,18 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
     };
   }
 
-  async function runEverythingStage({ query, fetchCount, callerSignal, cache }) {
-    // 整体预算：auto 模式下 http+es 两次尝试合计不超过 cfg.timeoutMs
+  async function runEverythingStage({ pattern, searchRoot, root, fetchCount, callerSignal, cache, filter }) {
+    // 所有索引后端共享一次查询的超时预算。
     const deadline = createDeadline(cfg.timeoutMs, callerSignal, "Everything backend stage");
     try {
       let order;
-      if (cfg.backend === "http") order = ["http"];
-      else if (cfg.backend === "es") order = ["es"];
+      if (cfg.backend !== "auto") order = [cfg.backend];
       else {
+        const configured = cfg.esPath !== "es.exe" || cfg.esArgsPrefix.length > 0 || cfg.esInstance ||
+          cfg.httpUrl !== "http://127.0.0.1:8080";
+        order = !configured && nativeAvailable() ? ["ipc", "http", "es"] : ["http", "es"];
         const preferred = cache.name && Date.now() < cache.until ? cache.name : null;
-        order = preferred ? [preferred, preferred === "http" ? "es" : "http"] : ["http", "es"];
+        if (order.includes(preferred)) order = [preferred, ...order.filter(name => name !== preferred)];
       }
 
       const errors = [];
@@ -108,7 +138,8 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
         }
         const remainingMs = Math.max(50, Math.min(cfg.timeoutMs, deadline.deadlineAt - Date.now()));
         try {
-          const result = await runOneBackend(name, { query, fetchCount, signal: deadline.signal, timeoutMs: remainingMs });
+          const { query } = buildEverythingQuery(pattern, name === "ipc" ? root : searchRoot, name === "ipc");
+          const result = await runOneBackend(name, { query, root, fetchCount, signal: deadline.signal, timeoutMs: remainingMs, filter });
           // 成功则更新 auto 后端缓存
           if (cfg.backend === "auto" && cfg.probeCacheMs > 0) {
             cache.name = name;
@@ -194,7 +225,7 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
     } else {
       const schemeMatch = /^([a-zA-Z][a-zA-Z0-9_-]+):/.exec(rawPath);
       if (schemeMatch && schemeMatch[1].length > 1) {
-        throw new Error(`Non-local path scheme "${schemeMatch[1]}:" is not supported by ${"opencode-everything-glob"} (local NTFS paths only)`);
+        throw new Error(`Non-local path scheme "${schemeMatch[1]}:" is not supported (local paths only)`);
       }
       if (/^[a-zA-Z]:(?![\\/])/.test(rawPath)) {
         throw new Error(`Drive-relative path is ambiguous and not supported: "${rawPath}" (use an absolute or workspace-relative path)`);
@@ -265,29 +296,43 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
       if (err instanceof GlobPatternError) throw new Error(`Invalid glob in pattern "${pattern}": ${err.message}`);
       throw err;
     }
-    const gitignoreRules = cfg.respectGitignore ? loadGitignoreRules(searchRoot) : [];
-    const { query } = buildEverythingQuery(pattern, searchRoot);
-    const fetchCount = computeBackendFetchCount(limit);
-    const cache = runtimeOpts.cache ?? { name: null, until: 0 };
+    toolCtx?.signal?.throwIfAborted();
+    const gitignoreRules = cfg.respectGitignore ? loadGitignoreRules(searchReal) : [];
 
     // 4. Everything 后端尝试 + 失败回退（仅包住后端阶段，权限与边界错误已在上面直接抛出）
     try {
-      const r = await runEverythingStage({ query, fetchCount, callerSignal: toolCtx?.signal, cache });
-      const backendMayHaveMore =
+      if (cfg.backend === "native") {
+        const request = {
+          root: searchReal, patterns: expandBraces(pattern), hidden: input.hidden === true,
+          caseSensitive: cfg.caseSensitive, maxDepth: cfg.maxDepth, limit,
+          excludeDirs: cfg.excludeDirs.filter(name => isExcludedDirName(name, cfg.excludeDirs, matcher.literalSegments)),
+          rules: gitignoreRules.map(({ pattern, negated, dirOnly }) => ({ patterns: expandBraces(pattern), negated, dirOnly })),
+        };
+        const result = await runNative({ request, signal: toolCtx?.signal, timeoutMs: cfg.timeoutMs, maxOutputBytes: cfg.maxOutputBytes });
+        toolCtx?.signal?.throwIfAborted();
+        // Rust 已完成匹配和忽略规则处理。宿主仍独立复核每个结果的真实路径和类型。
+        if (searchRoot !== searchReal) {
+          for (const item of result.items) item.fullPath = path.join(searchRoot, path.relative(searchReal, item.fullPath));
+        }
+        return filterAndFormatCandidates({
+          candidates: result.items, searchRoot, searchReal, workspaceDir, workspaceReal,
+          allowExternalPaths: cfg.allowExternalPaths, limit, backendMayHaveMore: result.truncated,
+          extraMetadata: { backend: "native", skipped: result.skipped },
+        });
+      }
+      const fetchCount = computeBackendFetchCount(limit);
+      const cache = runtimeOpts.cache ?? { name: null, until: 0 };
+      const filter = {searchRoot, searchReal, workspaceDir, workspaceReal, allowExternalPaths: cfg.allowExternalPaths,
+        matcher, excludeDirs: cfg.excludeDirs, gitignoreRules, limit};
+      const r = await runEverythingStage({ pattern, searchRoot, root: searchReal, fetchCount, callerSignal: toolCtx?.signal, cache, filter });
+      if (r.formatted) return r.formatted;
+      const backendMayHaveMore = r.truncated ?? (
         r.totalResults !== null && r.totalResults !== undefined
           ? r.totalResults > r.fetchedCount
-          : r.fetchedCount >= fetchCount;
+          : r.fetchedCount >= fetchCount);
       return filterAndFormatCandidates({
         candidates: r.items,
-        searchRoot,
-        searchReal,
-        workspaceDir,
-        workspaceReal,
-        allowExternalPaths: cfg.allowExternalPaths,
-        matcher,
-        excludeDirs: cfg.excludeDirs,
-        gitignoreRules,
-        limit,
+        ...filter,
         backendMayHaveMore,
         extraMetadata: { backend: r.backendName },
       });

@@ -73,6 +73,10 @@ export async function searchFastWalk({
 
       const batch = queue.slice(head, head + batchSize);
       head += batch.length;
+      if (head >= 1024 && head * 2 >= queue.length) {
+        queue.splice(0, head);
+        head = 0;
+      }
 
       const work = Promise.all(
         batch.map(async (item) => {
@@ -85,12 +89,12 @@ export async function searchFastWalk({
         }),
       );
 
-      let results;
+      let results, onAbort;
       try {
         results = await Promise.race([
           work,
           new Promise((_, rej) => {
-            const onAbort = () => {
+            onAbort = () => {
               const e = new Error("fast-walk interrupted");
               e.code = "WALK_INTERRUPTED";
               rej(e);
@@ -103,6 +107,8 @@ export async function searchFastWalk({
         if (signal?.aborted) throw signal.reason ?? err;
         timedOut = true;
         break;
+      } finally {
+        deadline.signal.removeEventListener("abort", onAbort);
       }
 
       for (const { item, entries, ok } of results) {

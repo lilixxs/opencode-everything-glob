@@ -5,12 +5,12 @@ import path from "node:path";
 export function isPathInsideOrEqual(parent, child) {
   if (typeof parent !== "string" || typeof child !== "string") return false;
   const rel = path.relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 export function isPathStrictlyInside(parent, child) {
   const rel = path.relative(parent, child);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return rel !== "" && isPathInsideOrEqual(parent, child);
 }
 
 /** 安全 realpath（不存在或权限不足时返回 null）。 */

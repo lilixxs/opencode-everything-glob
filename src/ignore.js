@@ -12,7 +12,7 @@ export function loadGitignoreRules(dir) {
   const file = path.join(dir, ".gitignore");
   let content;
   try {
-    const st = fs.statSync(file);
+    const st = fs.lstatSync(file);
     if (!st.isFile() || st.size > 256 * 1024) return [];
     content = fs.readFileSync(file, "utf8");
   } catch {
@@ -44,8 +44,9 @@ export function parseGitignoreRules(content) {
     if (!line) continue;
     if (line.includes("/")) anchored = true;
 
-    const regex = globToRegExp(anchored ? line : `**/${line}`, { dot: true, nocase: process.platform === "win32" });
-    rules.push({ regex, negated, dirOnly, anchored });
+    const pattern = anchored ? line : `**/${line}`;
+    const regex = globToRegExp(pattern, { dot: true, nocase: process.platform === "win32" });
+    rules.push({ pattern, regex, negated, dirOnly, anchored });
   }
   return rules;
 }

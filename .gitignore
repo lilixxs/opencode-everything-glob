@@ -5,3 +5,4 @@ coverage/
 Thumbs.db
 .env
 .env.*
+/native/target/
