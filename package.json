@@ -1,0 +1,39 @@
+{
+  "name": "opencode-everything-glob",
+  "version": "0.1.0",
+  "description": "Thin OpenCode V2 plugin replacing built-in glob with Everything (HTTP Server or es.exe); keeps grep untouched.",
+  "type": "module",
+  "main": "./index.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lilixxs/opencode-everything-glob.git"
+  },
+  "homepage": "https://github.com/lilixxs/opencode-everything-glob",
+  "bugs": {
+    "url": "https://github.com/lilixxs/opencode-everything-glob/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./src/glob.js": "./src/glob.js",
+    "./src/config.js": "./src/config.js",
+    "./src/ignore.js": "./src/ignore.js",
+    "./src/query.js": "./src/query.js",
+    "./src/walk.js": "./src/walk.js",
+    "./src/backends/http.js": "./src/backends/http.js",
+    "./src/backends/es.js": "./src/backends/es.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:isolated": "node scripts/test-isolated-server.mjs"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}
