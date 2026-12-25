@@ -2,6 +2,8 @@
 
 [English](./README.md) | **简体中文**
 
+![在 Rust IPC 模式下，OpenCode 用 glob 匹配路径，或用 everything_search 按名称、大小和日期筛选。两个工具都查询 Everything 索引并返回匹配文件。](./docs/images/everything-search.zh-CN.png)
+
 一个 OpenCode V2 插件（`0.1.0`）：用 Everything 索引后端（`ipc`、`http`、`es`）或本地 Rust 遍历后端（`native`）替代内置 `glob` 的实现（并增强其描述），同时新增独立的 `everything_search` 工具（固定走 Rust `ipc`，不走 `glob` 回退），完全保留原生 `grep`。
 
 - 纯 ESM JavaScript（`"type": "module"`），**零 npm 运行时依赖**（仅使用 Node 内置 `node:` 模块）。

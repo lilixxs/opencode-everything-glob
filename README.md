@@ -2,6 +2,8 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
+![With Rust IPC, OpenCode uses glob for path patterns or everything_search for name, size and date filters. Both query the Everything index and return matching files.](./docs/images/everything-search.png)
+
 An OpenCode V2 plugin (`0.1.0`) that replaces the built-in `glob` tool implementation (with an enhanced description) with an Everything index backend (`ipc`, `http`, or `es`) or a local Rust traversal backend (`native`), and adds an independent `everything_search` tool (fixed Rust `ipc`, no `glob` fallback), while leaving the native `grep` tool untouched.
 
 - Pure ESM JavaScript (`"type": "module"`) with **zero npm runtime dependencies** (Node built-in `node:` modules only).
