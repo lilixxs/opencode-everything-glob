@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-An OpenCode V2 plugin (`0.1.0`) that replaces the built-in `glob` tool implementation with an Everything index backend (`ipc`, `http`, or `es`) or a local Rust traversal backend (`native`), while leaving the native `grep` tool untouched.
+An OpenCode V2 plugin (`0.1.0`) that replaces the built-in `glob` tool implementation (with an enhanced description) with an Everything index backend (`ipc`, `http`, or `es`) or a local Rust traversal backend (`native`), and adds an independent `everything_search` tool (fixed Rust `ipc`, no `glob` fallback), while leaving the native `grep` tool untouched.
 
 - Pure ESM JavaScript (`"type": "module"`) with **zero npm runtime dependencies** (Node built-in `node:` modules only).
 - Node.js **`>= 22.18.0`**.
@@ -14,14 +14,16 @@ An OpenCode V2 plugin (`0.1.0`) that replaces the built-in `glob` tool implement
 
 **What it does**
 
-- Replaces only `glob`'s `execute` via `ctx.tool.transform` → `editor.update("glob", ...)`, preserving the built-in `input`/`output` schemas, `description`, and setting `codemode: false`. Falls back to `editor.add` only if `editor.update` is unavailable or `glob` does not exist yet.
+- Replaces `glob`'s `execute` via `ctx.tool.transform` → `editor.update("glob", ...)` and sets `draft.description` to `DEFAULT_GLOB_DESCRIPTION` (guiding models to use `everything_search` for keywords/sizes/dates/sorting, `grep` for contents, and `read` for known paths), while preserving the built-in `input`/`output` schemas and setting `codemode: false`. Falls back to `editor.add` only if `editor.update` is unavailable or `glob` does not exist yet.
+- Registers an independent `everything_search` tool via `editor.add` (`codemode: false`, `searchSchema`) that always runs the fixed Rust `ipc` backend directly (ignoring `options.backend` and never entering `glob`'s `fallback`).
 - Runs input validation, workspace boundary checks, and `ctx.permission.assert` **before** entering the backend/fallback block. Permission denials, disallowed external paths, invalid arguments, and invalid glob syntax throw directly — **never triggering fallback and never bypassing permissions**.
-- Supports four concrete backends (`ipc`, `native`, `http`, `es`) plus `auto`, and three fallback strategies (`builtin`, `fast-walk`, `error`).
+- Supports four concrete backends (`ipc`, `native`, `http`, `es`) plus `auto` for `glob`, and three fallback strategies (`builtin`, `fast-walk`, `error`).
+- Wraps both tools with independent in-memory meters (`src/metrics.js`) exposing `metadata.count`, `metadata.elapsedMs`, `metadata.fallback`, and `metadata.stats` (reset on reload; no keywords or paths recorded).
 
 **What it does not do**
 
 - **Does not touch `grep`**: it is never registered, overridden, or wrapped.
-- Does not change the native `glob` parameter/output schema seen by the model.
+- Does not change the native `glob` `input`/`output` schemas seen by the model (only `description` is enhanced).
 - Does not read, store, or transmit credentials (the HTTP backend does not support authentication).
 - Does not modify Everything settings, install background services, write disk indexes, or cache search results.
 - Does not download binaries at runtime; Rust crates (`serde`, `serde_json`, and `windows-sys` on Windows) are fetched by Cargo at build time only.
@@ -202,18 +204,86 @@ Defaults come from `DEFAULTS` in `src/config.js`. Precedence: `options` > enviro
 | `OPENCODE_EVERYTHING_GLOB_TIMEOUT_MS` | `timeoutMs` |
 | `OPENCODE_EVERYTHING_GLOB_DEBUG` (when `"1"`) | `debug` |
 
-### Tool call parameters (unchanged from native `glob`)
+### Tool call parameters
+
+#### `glob` (native `input`/`output` schemas preserved; enhanced `description`)
 
 | Parameter | Type | Description |
 |---|---|---|
 | `pattern` | `string` (required) | Glob pattern (e.g. `**/*.ts`, `src/**/*.{ts,tsx}`) |
-| `path` | `string` (optional) | Search directory (default `"."`, workspace root) |
+| `path` | `string` (optional) | Local drive directory (default `"."`, workspace root). Both tools reject UNC and device paths. |
 | `hidden` | `boolean` (optional) | Include dot-prefixed files/directories (default `false`) |
 | `limit` | `number` (optional) | Max results for this call; floored and clamped to `maxResults` (`0` returns empty with `metadata.backend = "none"`) |
 
+#### `everything_search` (independent tool; fixed Rust `ipc`, no `glob` fallback)
+
+Always runs the Rust `ipc` backend directly (requires `native/target/release/everything-glob.exe` and a running Everything main application), ignoring `options.backend` and never falling back via `options.fallback`. All parameters are optional; unknown fields are rejected (`additionalProperties: false`).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `query` | `string` | Literal substring of the file or directory name. NUL is invalid. The index prefilters by simple extensions when supplied, otherwise by a simple keyword of up to 128 characters. The plugin checks the exact substring locally. |
+| `extensions` | `string[]` | Filename extensions with or without leading dots (e.g. `["js", ".ts"]`); rejects empty entries, `/`, `\`, `\0`, and whitespace |
+| `type` | `"file" \| "directory" \| "all"` | Entry type to return (default `"all"`). `"file"` adds `file:` and IPC `size:` bounds (`minSize`/`maxSize`); `"directory"` adds `folder:` (size bounds checked locally only); `"all"` adds neither (size bounds checked locally only). |
+| `minSize` / `maxSize` | `integer >= 0` | Inclusive file size bounds in bytes (`minSize <= maxSize`; forwarded to IPC only when `type: "file"`, always checked locally against `stat.size`) |
+| `modifiedAfter` / `modifiedBefore` | `string` | Inclusive modification time bounds: ISO date (`YYYY-MM-DD`, UTC) or ISO datetime with timezone (`Z` or `±HH:MM` / `±HHMM`); `modifiedAfter <= modifiedBefore` |
+| `sortBy` | `"name" \| "path" \| "size" \| "modified"` | Global sort field (default `"path"`) |
+| `sortOrder` | `"asc" \| "desc"` | Sort direction (default `"asc"`) |
+| `includeMetadata` | `boolean` | When `true`, each match is one JSON line with `path`, `type`, `size` and `modified` (omitting the truncation notice line; empty results still return `"No files found"`). Check `metadata.truncated` for omitted matches. Defaults to `false`. |
+| `hidden` | `boolean` | Include dot-prefixed files/directories (default `false`) |
+| `path` | `string` | Search directory (default `"."`). Rejects UNC and device paths; external directories require `allowExternalPaths: true` and host authorization. See [large-range size-band behavior](#largest-files-example--size-band-behavior). |
+| `limit` | `integer` (`0..maxResults`) | Exact integer result limit (default `maxResults`; throws if non-integer or `> maxResults`; `0` returns empty with `metadata.backend = "none"`) |
+
+`everything_search` applies `excludeDirs` (without literal-segment exemption; pass `excludeDirs: []` to disable), `respectGitignore`, `caseSensitive`, `maxOutputBytes`, and `timeoutMs`. It returns `{ content, metadata }` (no `output` array). Cross-page top-K sorting uses a bounded max-heap with stable ascending `path` tie-breaking.
+
+Example call:
+
+```json
+{
+  "path": "src",
+  "query": "search",
+  "extensions": ["js", ".ts"],
+  "type": "file",
+  "minSize": 100,
+  "modifiedAfter": "2026-01-01T00:00:00Z",
+  "sortBy": "modified",
+  "sortOrder": "desc",
+  "includeMetadata": true,
+  "limit": 20
+}
+```
+
+When `includeMetadata: true`, each line in `content` has the shape `{"path":"C:\\repo\\src\\search-options.js","type":"file","size":1234,"modified":"2026-01-02T03:04:05.000Z"}`.
+
+##### Largest files example & size-band behavior
+
+Top 50 largest files on `C:\` (external directory: requires plugin option `allowExternalPaths: true` and host permission approval for `external_directory`, in addition to `everything_search` and `glob`):
+
+```json
+{
+  "path": "C:\\",
+  "type": "file",
+  "sortBy": "size",
+  "sortOrder": "desc",
+  "includeMetadata": true,
+  "limit": 50
+}
+```
+
+- **When size-band optimization triggers**: **only** when `type: "file"`, `sortBy: "size"`, and `sortOrder: "desc"` are all set. The plugin runs an initial 256-item IPC probe; if the probe already covers all candidates, it finishes immediately. Otherwise it discards the probe and scans mutually exclusive descending size bands (`2^30` down by powers of 2 to `2^20`, clipped to `minSize..maxSize`, plus a final band down to `minSize`) via Everything `size:>=`/`size:<=` filters.
+- **Cutoff-band tie handling**: each band is scanned across all its IPC pages before checking `canStopAt(min)`. It stops only after seeing at least `limit + 1` valid matches (`overflowed`) **and** confirming the current K-th file's measured `fs.statSync` size is `>= min`, so files tied at the cutoff size inside that band are all evaluated and ordered by ascending `path`.
+- **Index latency**: Everything's index may lag behind recent writes or resizes; a newly enlarged file whose indexed size is still small can sit in a skipped lower band and be missed. Deleted files are filtered out locally by `fs.statSync`, and a stale oversized index entry is checked against its real `stat.size` before stopping.
+- **Other sorts & timeouts**: any other combination (`type` other than `"file"`, `sortOrder: "asc"`, or sorting by `name`/`path`/`modified`) does not use size bands and can scan every matching IPC page until exhausted or timed out (`timeoutMs`). If a query times out, narrow `path` to a subdirectory, add `query`/`extensions`, bound `minSize`/`maxSize` (IPC `size:` bounds apply only when `type: "file"`), or raise `timeoutMs` (up to `120000`). No specific query latency is guaranteed.
+
 ## Backend behavior & `auto` conditions
 
-Check `metadata.backend` on the tool result: `"ipc"`, `"native"`, `"http"`, `"es"`, `"builtin"`, `"fast-walk"`, or `"none"` (when `limit === 0`). `metadata.truncated` indicates whether `limit` was reached or the backend reported more candidates. `metadata.skipped` is emitted only by `native`.
+Check `metadata` on results from both `glob` and `everything_search`:
+
+- `metadata.backend`: `"ipc"`, `"native"`, `"http"`, `"es"`, `"builtin"`, `"fast-walk"`, or `"none"` (when `limit === 0`). `everything_search` returns `"ipc"` or `"none"` only.
+- `metadata.count`: number of returned items.
+- `metadata.elapsedMs`: call duration in ms (rounded to `0.01`).
+- `metadata.fallback`: boolean indicating whether fallback occurred (`metadata.fallbackReason !== undefined`).
+- `metadata.stats`: `{ calls, failures, fallbacks, hits, elapsedMs, backends }` accumulated in memory **per workspace and per tool** (`src/metrics.js`; returned as a fresh snapshot so prior snapshots are not mutated). Resets on plugin reload/restart; records only numeric counters and per-backend call counts (including `"none"` when `limit === 0`, with no keywords, paths, errors, or results). Thrown errors increment `calls`, `failures`, and `elapsedMs` without returning metadata.
+- `metadata.truncated`: for `glob`, `true` when more than `limit` matched locally or `limit > 0` matches were collected while the backend reported more candidates; for `everything_search`, `true` only when `limit > 0` and at least `limit + 1` valid matches were observed. `metadata.skipped` is emitted only by `native`.
 
 | Mode | Requires Rust binary | Requires Everything | Probe order / behavior | Fallback on failure |
 |---|---|---|---|---|
@@ -259,7 +329,7 @@ In `src/executor.js`, the following checks execute **outside** the backend/fallb
 
 1. `pattern` (non-empty string), `limit` (finite non-negative number, clamped to `maxResults`), and `path` validation (`file://` converted via `fileURLToPath`; other multi-char URI schemes and drive-relative paths like `C:foo` are rejected; resolved path must exist and be a directory).
 2. With `allowExternalPaths: false` (default), a `path` whose `realpath` resolves outside `workspaceReal` throws immediately.
-3. When `ctx.permission.assert` is available and `toolCtx.sessionID` is a non-empty string, asserts `action: "glob"` with `resources: [pattern]`. If `path` is outside the workspace (when `allowExternalPaths: true`), additionally asserts `action: "external_directory"` with `resources: [searchRoot]`. Any denial throws immediately.
+3. When `ctx.permission.assert` is available and `toolCtx.sessionID` is a non-empty string, `glob` asserts `action: "glob"` with `resources: [pattern]`. `everything_search` additionally asserts `action: "everything_search"` with `resources: [searchReal]` (`save: [searchReal]`) before `action: "glob"` (`resources: ["**"]`). For **both** tools, if `path` is outside the workspace (when `allowExternalPaths: true`), `action: "external_directory"` is additionally asserted with `resources: [searchReal]` (`save: [searchReal]`). Without a non-empty `sessionID` and host `ctx.permission.assert`, external searches (and all `everything_search` calls, even inside the workspace) throw immediately. Any denial throws immediately.
 4. Invalid glob patterns (`GlobPatternError`) throw directly.
 5. Every candidate returned by any backend must pass `src/filter.js`: inside `searchRoot` (not `searchRoot` itself), inside `workspaceDir` (unless `allowExternalPaths: true`), `fs.statSync` existence check, and `safeRealpath` containment check against both `searchReal` and (by default) `workspaceReal` to block symlink/junction escapes.
 
@@ -277,11 +347,11 @@ In `src/executor.js`, the following checks execute **outside** the backend/fallb
 
 ## How it works (briefly)
 
-1. Validate `pattern`, `path`, and `limit`; resolve `searchRoot`/`searchReal` and enforce workspace boundaries.
-2. Assert `action: "glob"` (plus `external_directory` for external paths). Failures throw directly.
-3. Dispatch to `native`, or `runEverythingStage` (`ipc` / `http` / `es` / `auto` with `probeCacheMs` and shared `timeoutMs` budget). `ipc` and `native` share the 4-concurrent / 64-queue gate and 1.5 s idle Rust worker.
-4. Filter and format candidates in `src/filter.js` (scope, `realpath` check, `statSync`, deduplication; plus exact glob matching, `excludeDirs`, and `respectGitignore` for non-`native` backends).
-5. On backend failure (unless caller aborted), execute `fallback` (`builtin`, `fast-walk`, or `error`).
+1. Validate tool inputs (`glob` or `everything_search` via `createSelection`), resolve `searchRoot`/`searchReal`, and enforce workspace boundaries.
+2. Assert permissions (`glob`, plus `everything_search` for the search tool and `external_directory` with `searchReal` for external paths). Failures throw directly.
+3. For `glob`, dispatch to `native` or `runEverythingStage` (`ipc` / `http` / `es` / `auto` with `probeCacheMs` and shared `timeoutMs` budget). For `everything_search`, call `runOneBackend("ipc", ...)` directly without `glob` fallback. `ipc` and `native` share the 4-concurrent / 64-queue gate and 1.5 s idle Rust worker.
+4. Filter and format candidates in `src/filter.js` (scope, `realpath` check, `statSync`, deduplication; plus exact glob matching, `excludeDirs`, and `respectGitignore` for non-`native` backends, or `selection` heap top-K for `everything_search`).
+5. On `glob` backend failure (unless caller aborted), execute `fallback` (`builtin`, `fast-walk`, or `error`). Both tools are wrapped by `createMeter()` to attach `count`, `elapsedMs`, `fallback`, and `stats`.
 
 ## Commands & testing
 

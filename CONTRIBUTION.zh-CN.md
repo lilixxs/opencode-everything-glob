@@ -2,7 +2,7 @@
 
 [English](./CONTRIBUTION.md) | **简体中文**
 
-仅支持 Windows 的 OpenCode V2 插件（`package.json` 声明 `"os": ["win32"]`）：用 Everything（`ipc` / `http` / `es`）或本地 Rust 遍历（`native`）替代内置 `glob`，不触碰原生 `grep`。
+仅支持 Windows 的 OpenCode V2 插件（`package.json` 声明 `"os": ["win32"]`）：用 Everything（`ipc` / `http` / `es`）或本地 Rust 遍历（`native`）替代内置 `glob`（并增强描述），并新增独立的 `everything_search` 工具（固定 Rust `ipc`，不走 `glob` fallback），不触碰原生 `grep`。
 
 ## 提交 Issue
 
@@ -38,10 +38,11 @@ cargo clippy --manifest-path native/Cargo.toml --locked --all-targets
 
 | 路径 | 职责 |
 |---|---|
-| `index.js`, `src/index.js` | OpenCode V2 入口（`{ id, setup }`）；经 `editor.update("glob", ...)` 原地替换（退回 `editor.add`），捕获原 `execute`，返回清理函数 |
+| `index.js`, `src/index.js` | OpenCode V2 入口（`{ id, setup }`）；经 `editor.update("glob", ...)` 原地替换并设置 `DEFAULT_GLOB_DESCRIPTION`（保留 `input`/`output` schema，退回 `editor.add`），经 `editor.add` 注册 `everything_search`，为两工具分别挂接 `createMeter()`，捕获原 `execute`，返回清理函数 |
 | `src/config.js` | `DEFAULTS` 与 `normalizeOptions()`（`options` > `OPENCODE_EVERYTHING_GLOB_*` > 默认值）；非法值回退并记录警告 |
-| `src/executor.js` | 参数与边界校验、`ctx.permission.assert`、后端选择（`auto` / `ipc` / `http` / `es` / `native`）、`ipc` 分页及带 `AsyncLocalStorage` 防重入的 `fallback` |
-| `src/filter.js`, `src/ignore.js`, `src/walk.js` | 双重范围与 `realpath` 防逃逸过滤、输出格式化、根目录基础 `.gitignore` 与 `fast-walk` BFS 回退 |
+| `src/executor.js` | `DEFAULT_GLOB_DESCRIPTION`、参数与边界校验、`authorize()`（`ctx.permission.assert`：`glob`，独立搜索加 `everything_search`，外部目录按 `searchReal` 断言 `external_directory`）、后端选择（`auto` / `ipc` / `http` / `es` / `native`）、`ipc` 分页、`search()`（固定 Rust `ipc`，不走 `glob` fallback）及带 `AsyncLocalStorage` 防重入的 `fallback` |
+| `src/search-options.js`, `src/metrics.js` | `searchSchema`、`sizeBands()` 与 `createSelection()`（严格参数校验、本地精筛、有界最大堆跨页 top-K 排序、`canStopAt()` 早停与 JSON 行输出）；`createMeter()`（按工作区与工具在内存累计统计，不记录关键词/路径） |
+| `src/filter.js`, `src/ignore.js`, `src/walk.js` | 双重范围与 `realpath` 防逃逸过滤（支持 `everything_search` 的 `selection` 钩子）、输出格式化、根目录基础 `.gitignore` 与 `fast-walk` BFS 回退 |
 | `src/glob.js`, `src/query.js`, `src/util.js`, `src/selftest.js` | glob 编译、Everything 查询构造（`ipc` 可收窄固定前缀）、路径/超时工具及可选自测 RPC |
 | `src/backends/{http,es,native}.js`, `src/native-queue.js` | HTTP、`es.exe` 与 Rust 行协议后端；`native`/`ipc` 共享跨工作区并发闸门 |
 | `native/src/{main,windows,matcher,ipc}.rs` | stdin/stdout NDJSON 辅助程序，分发本地 Win32 遍历（`windows.rs`、`matcher.rs`）与 Everything `WM_COPYDATA` IPC（`ipc.rs`） |
@@ -54,13 +55,20 @@ cargo clippy --manifest-path native/Cargo.toml --locked --all-targets
 
 | 命令 | 需二进制 | 需 Everything | 范围与条件 |
 |---|---|---|---|
-| `npm test` | 否 | 否 | 执行 `test/*.test.js`。`test/native-bridge.test.js` 通过 `NODE_OPTIONS` mock 离线运行；`test/native.test.js` 有 3 个无条件用例，缺少二进制时 **跳过 8 个**（均无需真实 Everything） |
+| `npm test` | 否 | 否 | 执行 `test/*.test.js`（含 `search-bands.test.js`、`search-options.test.js`、`search-tool.test.js`）。`test/native-bridge.test.js` 通过 `NODE_OPTIONS` mock 离线运行；`test/native.test.js` 有 3 个无条件用例，缺少二进制时 **跳过 8 个**（均无需真实 Everything） |
 | `npm run test:native` | 是（先构建） | 否 | 先构建 release 二进制，再运行 `cargo test --locked`（`main.rs`、`matcher.rs`、`ipc.rs`）和 `test/native*.test.js`（不跑其他 JS 测试） |
-| `npm run test:isolated` | 可选 | 否（`--live-ipc`：是） | 默认跑 4 个模拟/回退场景；有二进制加 `rust-native`，传 `--live-ipc` 才加 `rust-ipc`（需默认 Everything GUI 运行并索引临时工作区）。脚本硬编码本机 OpenChamber OpenCode Server 路径，他机运行前需自行检查调整；日志密码脱敏为 `[REDACTED]` |
+| `npm run test:isolated` | 可选 | 否（`--live-ipc`：是） | 默认跑 4 个模拟/回退场景；有二进制加 `rust-native`，传 `--live-ipc` 才加 `rust-ipc`（需默认 Everything GUI 运行并索引临时工作区；启用 `checkSearch` 校验 `everything_search` 及外部路径拒绝/允许）。脚本硬编码本机 OpenChamber OpenCode Server 路径，他机运行前需自行检查调整；日志密码脱敏为 `[REDACTED]` |
 | `npm run bench:native [dirs]` | 是（不构建） | 否 | 在临时目录（`dirs * 100` 空文件，默认 `dirs=100`）对比 Rust `native` 与 JS `searchFastWalk`，校验结果集一致后清理 |
 | `npm run bench:ipc [esPath]` | 是（不构建） | 是（默认 GUI） | 对已有 `native/src`（`*.rs`）对比 Rust `ipc` 与 `es.exe`（避免新建文件索引延迟），与 `fs.readdirSync` 核对结果 |
 
 运行任一基准脚本前需先执行 `npm run build:native`。
+
+`everything_search` 补充覆盖范围（以下 JS 测试均离线运行，无需 Rust 二进制或真实 Everything）：
+
+- `test/search-bands.test.js`（2 个用例）：`sizeBands()` 边界区间无重叠无缺口；超大目录查最大 50 个文件时不扫描小文件并保留路径升序并列次序与 `metadata.truncated`；`canStopAt()` 在恰好满额或堆顶低于分段下界（索引过期）时保持 `false`，在 `overflowed` 且覆盖下界后返回 `true`。
+- `test/search-options.test.js`（17 个用例）：`createSelection()` 严格参数校验（未知字段、非法边界/日期/缺时区、`limit` 不钳制）、粗筛 `pattern` 构造且不注入不安全关键词、basename 字面量 `query`、`extensions`、`type`、`minSize`/`maxSize` 与 ISO `modifiedAfter`/`modifiedBefore` 闭区间、`caseSensitive`、`sortBy` × `sortOrder` 及路径升序决胜、全局 top-K 与去重、`includeMetadata` JSON 行（截断仅标 `metadata.truncated`）、`maxOutputBytes` 超限抛错、空结果、复用传入 `fs.Stats` 与组合过滤。
+- `test/search-tool.test.js`（4 个用例）：亚毫秒 `mtimeMs` 取整对齐、默认越界/Windows UNC/缺权限拒绝与卸载恢复注册表、junction `realpath` 授权顺序（`everything_search` → `glob` → `external_directory`）且任一拒绝不回退、统计不泄漏关键词或路径，以及两工具独立的 `metadata.stats`（`everything_search` 无 `output` 字段）。
+- `--live-ipc`（`scripts/test-isolated-server.mjs` 的 `rust-ipc` 场景与 `src/selftest.js`）：启动自测核对 `globDescriptionUpdated` 与 `searchPresent`；RPC `selftest` 以 `checkSearch: true` 与 `allowExternalPaths: true`（`backend: "auto"`、`fallback: "error"`）运行，验证工作区内 `everything_search`（`count: 2`、`backend: "ipc"`、`stats.hits: 2`、`name` 降序 `beta.ts` 在 `alpha.ts` 前），确认首会话（`external_directory: "deny"`）报 `external_directory` 错误且无 `externalCount`，再新建第二会话（`external_directory: "allow"`）验证 `authorizedCount === 1`。注：`callSelfTest` 仅在 `rpc.unavailable` 时重试（最多 5 次、间隔 200 ms）。
 
 ## CI 范围
 
@@ -72,8 +80,9 @@ CI **不覆盖** `test:isolated`（含 `--live-ipc`）、真实 Everything 集�
 
 - 纯 ESM（仅 `node:*`，无 npm 依赖）；Rust 依赖保持精简，`native/src/matcher.rs` 保持纯 `std`。
 - 注释用中文、标识符用英文，行为与内置 `glob` schema 及输出格式保持一致。
-- **只覆盖 `glob`，不动 `grep`**：不注册、不覆盖、不包装 `grep`。
-- **权限与边界**：进入后端前先执行 `ctx.permission.assert`（工作区外额外断言 `external_directory`）；权限拒绝、越界与取消绝不触发回退。保留 `src/filter.js` 双重范围与 `realpath` 校验及 `native/src/windows.rs` 跳过重解析点行为。
+- **只覆盖 `glob` 并新增 `everything_search`，不动 `grep`**：不注册、不覆盖、不包装 `grep`。
+- **权限与边界**：进入后端前先执行 `ctx.permission.assert`（工作区外按真实目录 `searchReal` 额外断言 `external_directory`）；两工具访问外部路径均需 `allowExternalPaths: true`、`sessionID` 及宿主权限断言。`everything_search` 即使在工作区内也始终要求 `sessionID` 与宿主权限断言，并额外断言 `everything_search` 权限；固定走 Rust `ipc`，不走 `glob` fallback。权限拒绝、越界与取消绝不触发回退。保留 `src/filter.js` 双重范围与 `realpath` 校验及 `native/src/windows.rs` 跳过重解析点行为。
+- **统计隐私**：`src/metrics.js` 仅按工作区和工具在内存累计数值统计，不得记录关键词、路径、错误或结果内容。
 - **超时、回退与过滤**：保留 `timeoutMs` 与 `fallback`（`builtin` 仅委托替换前捕获的原 `execute` 并带 `AsyncLocalStorage` 防重入）。Everything 结果仅作超集，须经 `src/filter.js` 精确匹配；`native` 结果仍须复核范围、类型与 `realpath`。
 
 ## PR 流程

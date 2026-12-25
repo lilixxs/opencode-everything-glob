@@ -1,5 +1,7 @@
 import path from "node:path";
 import { normalizeOptions } from "./config.js";
+import { createMeter } from "./metrics.js";
+import { searchSchema } from "./search-options.js";
 import { createGlobExecutor, SELF_EXECUTE, DEFAULT_GLOB_DESCRIPTION } from "./executor.js";
 import { runInServerSelfTest, registerSelfTestRpc } from "./selftest.js";
 
@@ -29,6 +31,8 @@ export async function setup(ctx, factoryOptions = {}) {
 
   const exec = createGlobExecutor({ ctx, cfg, workspaceDir: normWorkspace });
   const cache = { name: null, until: 0 };
+  const globMeter = createMeter();
+  const searchMeter = createMeter();
 
   for (const w of cfg.warnings) {
     process.stderr.write(`[opencode-everything-glob] option warning: ${w}\n`);
@@ -39,7 +43,7 @@ export async function setup(ctx, factoryOptions = {}) {
     let capturedBuiltin = null;
 
     const makeToolExecute = (keepOutputSchema) => {
-      const fn = (input, toolCtx) => exec.executeCore(input, toolCtx, { keepOutputSchema, cache });
+      const fn = (input, toolCtx) => globMeter(() => exec.executeCore(input, toolCtx, { keepOutputSchema, cache }));
       fn[SELF_EXECUTE] = true;
       return fn;
     };
@@ -53,9 +57,7 @@ export async function setup(ctx, factoryOptions = {}) {
           capturedBuiltin = prevExec;
         }
         const keepOutputSchema = draft.output !== undefined && draft.output !== null;
-        if (typeof draft.description !== "string" || !draft.description) {
-          draft.description = DEFAULT_GLOB_DESCRIPTION;
-        }
+        draft.description = DEFAULT_GLOB_DESCRIPTION;
         draft.options = { ...(draft.options && typeof draft.options === "object" ? draft.options : {}), codemode: false };
         // 绝不修改 draft.input / draft.output：保持内置 pattern/path/hidden/limit schema 与输出 schema 原样
         draft.execute = makeToolExecute(keepOutputSchema);
@@ -72,8 +74,6 @@ export async function setup(ctx, factoryOptions = {}) {
       if (existing && typeof existing.execute === "function" && !existing.execute[SELF_EXECUTE]) {
         exec.state.builtinExecute = existing.execute;
       }
-      const addExec = (input, toolCtx) => exec.executeCore(input, toolCtx, { keepOutputSchema: false, cache });
-      addExec[SELF_EXECUTE] = true;
       editor.add({
         name: "glob",
         description: DEFAULT_GLOB_DESCRIPTION,
@@ -88,18 +88,27 @@ export async function setup(ctx, factoryOptions = {}) {
           },
           required: ["pattern"],
         },
-        execute: addExec,
+        execute: makeToolExecute(false),
       });
     }
+    editor.add({
+      name: "everything_search",
+      description: "Search the Windows Everything index by literal filename keyword, extension, file/directory type, size in bytes or modification time. Prefer this over shell listings for filtered or sorted results. Specify a narrow directory; external paths require permission. Requires the Rust helper and running Everything. Use grep for file contents.",
+      options: { codemode: false },
+      input: searchSchema,
+      execute: (input, toolCtx) => searchMeter(() => exec.search(input, toolCtx)),
+    });
   });
 
   process.stderr.write(
-    `[opencode-everything-glob] active: replaced 'glob' only (grep untouched); backend=${cfg.backend}, fallback=${cfg.fallback}, ` +
+    `[opencode-everything-glob] active: glob + everything_search (grep untouched); backend=${cfg.backend}, fallback=${cfg.fallback}, ` +
       `maxResults=${cfg.maxResults}, timeoutMs=${cfg.timeoutMs}, dir=${normWorkspace}\n`,
   );
 
   let selfTestRpcReg = null;
   if (cfg.selfTest) {
+    // 先注册 RPC，再写入启动报告，避免测试端看到报告时接口尚不可用。
+    selfTestRpcReg = await registerSelfTestRpc({ ctx, workspaceDir: normWorkspace, executeCore: exec.executeCore });
     // 超时兜底，绝不让自检挂住服务端启动；结束后清理定时器
     let timer;
     try {
@@ -112,7 +121,6 @@ export async function setup(ctx, factoryOptions = {}) {
     } finally {
       if (timer) clearTimeout(timer);
     }
-    selfTestRpcReg = await registerSelfTestRpc({ ctx, workspaceDir: normWorkspace, executeCore: exec.executeCore });
   }
 
   // 返回清理函数：插件卸载/重载时 OpenCode 会调用；同时注册本身的 scope 也会自动 dispose（幂等）

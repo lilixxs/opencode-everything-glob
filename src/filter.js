@@ -29,6 +29,7 @@ export function filterAndFormatCandidates({
   entries = [],
   seen = new Set(),
   deferPartial = false,
+  selection,
 }) {
   let exceededLimit = false;
 
@@ -71,6 +72,10 @@ export function filterAndFormatCandidates({
     if (path.relative(searchReal, real) === "") continue; // 不能是搜索根自身
     if (!allowExternalPaths && !isPathInsideOrEqual(workspaceReal, real)) continue;
 
+    if (selection) {
+      selection.accept(fullPath, st);
+      continue;
+    }
     const dedupKey = process.platform === "win32" ? fullPath.toLowerCase() : fullPath;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
@@ -89,7 +94,7 @@ export function filterAndFormatCandidates({
   }
 
   // 等最后一页再构造输出，避免每页重新复制前面的所有结果。
-  if (deferPartial && backendMayHaveMore && entries.length < limit) return null;
+  if (selection || (deferPartial && backendMayHaveMore && entries.length < limit)) return null;
   const finalEntries = entries.slice(0, limit);
   const truncated = exceededLimit || (backendMayHaveMore && finalEntries.length >= limit && limit > 0);
   const output = finalEntries.map((e) => ({ path: e.path, type: e.type }));

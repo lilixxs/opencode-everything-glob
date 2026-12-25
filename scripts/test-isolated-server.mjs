@@ -333,7 +333,7 @@ async function main() {
   const scenarios = [
     ...(process.argv.includes("--live-ipc") ? [{
       key: "rust-ipc",
-      options: {backend: "auto", fallback: "error", maxResults: 50},
+      options: {backend: "auto", fallback: "error", maxResults: 50, allowExternalPaths: true},
       expectBackend: "ipc",
     }] : []),
     ...(nativeAvailable() ? [{
@@ -431,18 +431,20 @@ async function main() {
       const openapiRes = await httpGetJson(srv.baseUrl, "/openapi.json");
 
       // 创建纯数据库 session（不发 prompt、不发 generate、零模型推理），再用 RPC 携带真实 sessionID 调用已注册 glob
-      const sessRes = await httpPostJson(
+      const createSession = (externalEffect) => httpPostJson(
         srv.baseUrl,
         "/api/session",
         {
           title: "oeg-selftest-no-model",
           permissions: [
-            { action: "glob", resource: "*", effect: "allow" },
-            { action: "external_directory", resource: "*", effect: "deny" },
+              { action: "glob", resource: "*", effect: "allow" },
+              { action: "everything_search", resource: "*", effect: "allow" },
+              { action: "external_directory", resource: "*", effect: externalEffect },
           ],
         },
         { "location[directory]": workspaceDir },
       );
+      const sessRes = await createSession("deny");
       const sessionObj = sessRes.body?.data ?? sessRes.body;
       const sessionID = sessionObj?.id;
       const sessionAgent = sessionObj?.agent;
@@ -451,16 +453,26 @@ async function main() {
         ? await httpGetJson(srv.baseUrl, `/api/session/${encodeURIComponent(sessionID)}/message`, { "location[directory]": workspaceDir })
         : { status: 0, body: null };
 
-      const rpcRes = sessionID
-        ? await httpPostJson(
-            srv.baseUrl,
-            "/api/rpc/opencode-everything-glob/selftest",
-            { input: { pattern: "**/*.ts", sessionID, ...(sessionAgent ? { agent: sessionAgent } : {}) } },
-            { "location[directory]": workspaceDir },
-          )
-        : { status: 0, body: null };
+      async function callSelfTest(id, agent) {
+        if (!id) return { status: 0, body: null };
+        // 创建会话可能触发宿主重载，仅重试尚未注册的接口，不重试实际执行错误。
+        for (let attempt = 0; ; attempt++) {
+          const response = await httpPostJson(srv.baseUrl, "/api/rpc/opencode-everything-glob/selftest",
+            { input: { pattern: "**/*.ts", checkSearch: sc.key === "rust-ipc", sessionID: id, agent } },
+            { "location[directory]": workspaceDir });
+          if (response.body?.type !== "rpc.unavailable" || attempt >= 5) return response;
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+      }
+      const rpcRes = await callSelfTest(sessionID, sessionAgent);
 
       const rpcOut = rpcRes.body?.output ?? rpcRes.body;
+      if (sc.key === "rust-ipc" && rpcOut) {
+        const allowed = await createSession("allow");
+        const session = allowed.body?.data ?? allowed.body;
+        const check = await callSelfTest(session?.id, session?.agent);
+        rpcOut.authorizedCount = (check.body?.output ?? check.body)?.externalCount;
+      }
       const msgsAfter = sessionID
         ? await httpGetJson(srv.baseUrl, `/api/session/${encodeURIComponent(sessionID)}/message`, { "location[directory]": workspaceDir })
         : { status: 0, body: null };
@@ -490,7 +502,10 @@ async function main() {
         stData.checks.outsidePathRejected === true &&
         rpcOut?.ok === true &&
           rpcBackend === sc.expectBackend &&
-          (sc.key !== "rust-ipc" || rpcOut.registered.count === 2) &&
+          (sc.key !== "rust-ipc" || (rpcOut.registered.count === 2 && rpcOut.search?.count === 2 &&
+            /external_directory/.test(rpcOut.externalError) && rpcOut.externalCount === undefined && rpcOut.authorizedCount === 1 &&
+            rpcOut.search.metadata.backend === "ipc" && rpcOut.search.metadata.stats.hits === 2 &&
+            /beta\.ts[\s\S]*alpha\.ts/.test(rpcOut.search.contentPreview))) &&
         zeroModelTurns === true &&
         allReturnedInsideWorkspace === true &&
         noLeakInRpc === true &&

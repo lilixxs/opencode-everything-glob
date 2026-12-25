@@ -1,6 +1,6 @@
 # AGENT-SETUP：让另一个 Agent 帮你安装 opencode-everything-glob
 
-本文档提供给把第 2 部分提示词交给另一个 Agent（如 OpenCode 会话）在 Windows 本机执行的使用者。仅替换 `glob` 工具实现，不触碰 `grep`；零 npm 运行时依赖（见 `package.json`：`os: ["win32"]`、`engines.node: ">=22.18.0"`）。
+本文档提供给把第 2 部分提示词交给另一个 Agent（如 OpenCode 会话）在 Windows 本机执行的使用者。替换 `glob` 工具实现（增强描述）并新增独立的 `everything_search` 工具（固定 Rust `ipc`，不走 `glob` 回退），不触碰 `grep`；零 npm 运行时依赖（见 `package.json`：`os: ["win32"]`、`engines.node: ">=22.18.0"`）。
 
 ---
 
@@ -24,18 +24,20 @@
 2. **克隆/复用与按需构建**：克隆或安全复用仓库；`ipc`/`native` 分支运行 `npm run build:native` 生成固定产物 `native\target\release\everything-glob.exe`。
 3. **以源码为准核对配置**：对照 `src/config.js`（`DEFAULTS`、`ENV_MAP`、`normalizeOptions`）与 `src/executor.js` 核对最终 `options`。
 4. **备份并幂等更新 `opencode.json`**：先生成 `opencode.json.bak-YYYYMMDD-HHMMSS`，仅新增或原地更新匹配条目，写后 `JSON.parse` 校验。
-5. **校验实际后端（防回退误判）**：用 `limit > 0` 调用 `glob`，核对 `metadata.backend`、`metadata.fallbackReason` 与 stderr 日志；无法获取时标“待确认”。
+5. **校验实际后端（防回退误判）**：用 `limit > 0` 调用 `glob`，核对 `metadata.backend`、`metadata.fallback`（及 `metadata.fallbackReason`）、`metadata.count`、`metadata.elapsedMs`、`metadata.stats` 与 stderr 日志；无法获取时标“待确认”。
 6. **汇报与回滚说明**：汇报体检结果、备份路径、脱敏配置差异、实际后端校验结论及回滚/卸载方法。
 
 ### 配置说明与安全底线
 
 - **完整选项与环境变量**：参见 [README.zh-CN.md](./README.zh-CN.md)（中文基础选项）；`ipc` / `native` 新增行为及全部默认值一律以 [src/config.js](./src/config.js) 与 [README.md](./README.md) 为准。
+- **独立工具 `everything_search`**：固定直连 Rust `ipc`（需构建二进制并运行 Everything 主程序，忽略 `options.backend`，不走 `glob` fallback）。支持字面量子串 `query`、`extensions`（字符串数组）、`type`（`file`/`directory`/`all`）、`minSize`/`maxSize`（字节）、`modifiedAfter`/`modifiedBefore`（ISO 日期 UTC 或带时区 ISO 时间）、`sortBy`（`name`/`path`/`size`/`modified`）、`sortOrder`（`asc`/`desc`）、`includeMetadata`（`true` 时每行输出 JSON `{path,type,size,modified}`）、`hidden`、`path`、`limit`（严格整数 `0..maxResults`）。跨页全局排序建议传入较窄目录 `path`。
 - **关键要点**：
   - `OPENCODE_EVERYTHING_GLOB_DEBUG` 仅在值为 `"1"` 时生效；`esArgsPrefix` 与 `selfTest` 仅供测试，正常使用勿配置。
-  - `excludeDirs` 作用于 `ipc`、`native`、`es`、`http`、`fast-walk`，**不作用于 `builtin` 回退**。
+  - `excludeDirs` 作用于 `ipc`、`native`、`es`、`http`、`fast-walk`（含 `everything_search`），**不作用于 `builtin` 回退**。
+  - 两个工具的 `metadata.stats`（`calls`、`failures`、`fallbacks`、`hits`、`elapsedMs`、`backends`）按工作区和工具在内存独立累计，重载重置，不记录关键词或路径。
   - `npm run bench:ipc`（见 `scripts/bench-ipc.mjs`）会同时调用 `ipc` 和 `es.exe`，无 `es.exe` 时不可用作纯 `ipc` 校验。
 - **权限、备份与回滚**：
-  - 权限与越界校验在回退 `try/catch` 之外执行，拒绝或越界直接抛错，绝不回退绕过。
+  - 权限与越界校验在回退 `try/catch` 之外执行，拒绝或越界直接抛错，绝不回退绕过。两工具访问外部路径均需 `allowExternalPaths: true`、`sessionID` 及宿主 `glob` + `external_directory`（按真实目录 `searchReal`）权限；`everything_search` 即使在工作区内也始终需要 `sessionID` 和宿主权限断言，并额外断言 `everything_search` 权限。
   - 绝不读取、打印或外泄凭据；不改 Everything 防火墙/认证/系统服务/注册表；不代开 HTTP Server 或擅自安装软件。
   - 配置写坏用 `opencode.json.bak-YYYYMMDD-HHMMSS` 恢复；卸载仅需从 `plugins` 数组删除本插件条目并重载/重启 OpenCode。
 
@@ -44,7 +46,7 @@
 ## 第 2 部分：可直接复制的 Agent 安装提示词
 
 ```text
-你是在 Windows 上为我安装并验证 opencode-everything-glob（仅替换 glob，不触碰 grep）的 Agent。任何一步被拒绝、缺少前提或失败，立即停止并汇报，不要绕过。
+你是在 Windows 上为我安装并验证 opencode-everything-glob（替换 glob 并新增独立的 everything_search，不触碰 grep）的 Agent。任何一步被拒绝、缺少前提或失败，立即停止并汇报，不要绕过。
 
 仓库地址（package.json）：https://github.com/lilixxs/opencode-everything-glob.git
 
@@ -106,15 +108,16 @@
 - 重载后调用一次 glob（如 pattern "**/*.md"、path 为仓库目录、limit 大于 0，如 20；limit: 0 会返回 backend: "none"）。
 - 逐项核对：
   1. metadata.backend 严格等于期望值（默认 "ipc"；可选分支 "native"/"es"/"http"）。若为 "builtin" 或 "fast-walk"，说明发生回退，判定验收未通过。
-  2. metadata.fallbackReason 必须不存在；若存在，脱敏摘录并判未通过。
-  3. （可选辅助证据）若可读 stderr，确认出现 "[opencode-everything-glob] active: replaced 'glob' only (grep untouched); backend=..." 且无 "backend failed; using fallback="。
+  2. metadata.fallback 为 false 且 metadata.fallbackReason 不存在；若存在，脱敏摘录并判未通过。同时记录 metadata.count、metadata.elapsedMs 与 metadata.stats（仅数值计数，无路径/关键词）。
+  3. （可选辅助证据）若可读 stderr，确认出现 "[opencode-everything-glob] active: glob + everything_search (grep untouched); backend=..." 且无 "backend failed; using fallback="。
   4. 核对 excludeDirs（若仓库内无 node_modules/dist/build 等，如实说明“未覆盖到”；注意 builtin 回退不应用 excludeDirs）。
   5. 若缺少 metadata.backend 字段，必须汇报“实际后端待确认”（stderr 仅作可选辅助证据）；经我同意可临时将 options.fallback 改为 "error"（可配 "debug": true）重载复测以暴露故障，测完按我决定恢复 "builtin" 或保留 "error"。
+- （可选）ipc 路线可额外调用一次 everything_search（传窄目录 path、limit > 0，如 10），核对 metadata.backend 为 "ipc"（注意它固定走 Rust ipc，不走 glob fallback，且始终需要 sessionID 与 everything_search/glob 权限）。
 - 可选负向核对：allowExternalPaths 为 false 时，path: ".." 应直接报错而非回退绕过。
 - 注意：不要把 npm run bench:ipc 当作纯 ipc 验证（它会同时调用 es.exe）。
 
 第 6 步（汇报与回滚）：
-- 汇报：体检结果、仓库目录与构建产物路径、备份路径、幂等判定（新增/更新）、脱敏后的最终条目、JSON.parse 校验结果、测试 glob 的 metadata.backend / fallbackReason / skipped（仅 native）/ excludeDirs 覆盖与 stderr 状态、待确认项。
+- 汇报：体检结果、仓库目录与构建产物路径、备份路径、幂等判定（新增/更新）、脱敏后的最终条目、JSON.parse 校验结果、测试 glob 的 metadata.backend / fallback / fallbackReason / count / elapsedMs / stats / skipped（仅 native）/ excludeDirs 覆盖与 stderr 状态、可选 everything_search 校验结果、待确认项。
 - 回滚与卸载：配置异常用 opencode.json.bak-YYYYMMDD-HHMMSS 恢复；卸载仅需从 plugins 删除本插件条目并重载/重启 OpenCode，无 Everything 侧残留。
 ```
 
@@ -124,9 +127,11 @@
 
 | 现象 | 处理 |
 |---|---|
-| `metadata.backend` 为 `builtin`/`fast-walk` 或带 `fallbackReason` | 已回退，未命中目标后端；查 `fallbackReason`/stderr 或临时设 `"fallback": "error"` 复现 |
+| `metadata.backend` 为 `builtin`/`fast-walk`、`fallback: true` 或带 `fallbackReason` | 已回退，未命中目标后端；查 `fallbackReason`/stderr 或临时设 `"fallback": "error"` 复现 |
 | `Everything IPC instance unavailable` | 确认 Everything 主程序（非仅 `-svc`）运行，且 `esInstance` 与实例名一致 |
 | 找不到 `everything-glob.exe` / `ENOENT` | 执行 `npm run build:native`；产物路径固定在 `native\target\release\everything-glob.exe` |
+| `everything_search` 报 `Search requires a sessionID and host permission checks` 或失败不回退 | 该工具始终需要 `sessionID` 与宿主权限断言（`everything_search`、`glob`，外部目录另需 `allowExternalPaths: true` 与真实目录 `external_directory`）；且固定走 Rust `ipc`，不走 `glob` fallback |
+| 大范围查最大文件慢或报 `Everything search timed out` | 同时指定 `type: "file"`、`sortBy: "size"` 和 `sortOrder: "desc"` 才能启用大小分段优化。若仍超时，缩小 `path` 或增加 `extensions`、`query`、`minSize` 筛选条件。所有分段共用 `timeoutMs`（默认 5000 毫秒，可设 50–120000 毫秒）。超时不会触发 `glob` 回退。 |
 | `auto` 跳过 `ipc` | `httpUrl`（含显式填默认补尾斜杠后）/`esPath`/`esInstance`/`esArgsPrefix` 任一非默认或缺少二进制均会跳过；改为显式 `"backend": "ipc"` |
 | `metadata.backend` 为 `none` | `limit` 传了 `0`，改为 `> 0` 重测 |
 | `es.exe` 退出码 `7`/`8` | Everything 主程序或 IPC 不可用（`9` 为无结果，视为空） |

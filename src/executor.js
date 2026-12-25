@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { compileGlob, expandBraces, GlobPatternError } from "./glob.js";
 import { nativeAvailable } from "./backends/native.js";
 import { runNative } from "./native-queue.js";
+import { createSelection, sizeBands } from "./search-options.js";
 import { searchEverythingHttp } from "./backends/http.js";
 import { searchEverythingEs } from "./backends/es.js";
 import { buildEverythingQuery, computeBackendFetchCount } from "./query.js";
@@ -17,7 +18,7 @@ import { briefError, createDeadline, isPathInsideOrEqual, safeRealpath } from ".
 export const SELF_EXECUTE = Symbol.for("opencode-everything-glob.self-execute");
 
 export const DEFAULT_GLOB_DESCRIPTION =
-  'Search file paths using a glob pattern (examples: "**/*.ts", "src/**/*.tsx").';
+  'Find paths by glob (e.g. "**/*.ts", "src/**/*.{js,tsx}") with Windows Everything index acceleration when available. Prefer glob over recursive shell listings for path patterns. Use everything_search for filename keywords, sizes, dates or sorted results, grep for contents, and read for known paths.';
 
 /**
  * 构造独立于工具注册表的 glob 执行核心。
@@ -74,14 +75,22 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
         if (filter.searchRoot !== root) {
           for (const item of page.items) item.fullPath = path.join(filter.searchRoot, path.relative(root, item.fullPath));
         }
-        const previous = entries.length;
-        const formatted = filterAndFormatCandidates({ ...filter, entries, seen, deferPartial: true, candidates: page.items,
-          backendMayHaveMore: page.truncated, extraMetadata: { backend: "ipc" } });
-        for (let i = previous; i < entries.length; i++) {
-          retainedBytes += Buffer.byteLength(entries[i].path) + 1;
-          if (retainedBytes > cfg.maxOutputBytes) throw new Error("IPC results exceeded maxOutputBytes");
+        if (filter.selection) {
+          // 小目录一次完成。探测页未覆盖全部候选时改查互斥分段，避免重复计算。
+          if (filter.probe && page.truncated) return { needsBands: true };
+          filterAndFormatCandidates({ ...filter, candidates: page.items });
+          if (Date.now() >= filter.deadlineAt) throw new Error("Everything search timed out");
+          if (!page.truncated) return { backendName: "ipc" };
+        } else {
+          const previous = entries.length;
+          const formatted = filterAndFormatCandidates({ ...filter, entries, seen, deferPartial: true, candidates: page.items,
+            backendMayHaveMore: page.truncated, extraMetadata: { backend: "ipc" } });
+          for (let i = previous; i < entries.length; i++) {
+            retainedBytes += Buffer.byteLength(entries[i].path) + 1;
+            if (retainedBytes > cfg.maxOutputBytes) throw new Error("IPC results exceeded maxOutputBytes");
+          }
+          if (formatted) return { backendName: "ipc", formatted };
         }
-        if (formatted) return { backendName: "ipc", formatted };
         const consumed = page.items.length + page.skipped;
         if (!consumed || consumed > size) throw new Error("Invalid Everything IPC page size");
         offset += consumed;
@@ -215,10 +224,15 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
     }
     const limit = Math.min(Math.floor(rawLimit), cfg.maxResults);
 
-    // 1. 路径解析与工作区边界（绝不走 fallback）
+    const { searchRoot, searchReal } = await authorize(input, toolCtx, pattern);
+    return runGlob(input, toolCtx, runtimeOpts, pattern, limit, searchRoot, searchReal);
+  }
+
+  async function authorize(input, toolCtx, pattern, advanced = false) {
+    toolCtx.signal?.throwIfAborted();
     let rawPath = input.path === undefined || input.path === null ? "." : input.path;
     if (typeof rawPath !== "string") {
-      throw new Error('Invalid "path" for tool "glob": expected a string');
+      throw new Error('Invalid "path": expected a string');
     }
     if (rawPath.startsWith("file://")) {
       rawPath = fileURLToPath(rawPath);
@@ -233,6 +247,18 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
     }
 
     const searchRoot = path.resolve(workspaceDir, rawPath || ".");
+    // 在 realpath/stat 之前拒绝 UNC 和设备路径，避免未授权的网络访问。
+    if (process.platform === "win32" && searchRoot.startsWith("\\\\")) {
+      throw new Error("Only local drive paths are supported for file search");
+    }
+    const canAssert = typeof ctx?.permission?.assert === "function" && typeof toolCtx.sessionID === "string" && !!toolCtx.sessionID.trim();
+    const localRoot = isPathInsideOrEqual(workspaceDir, searchRoot);
+    if (!localRoot) {
+      if (!cfg.allowExternalPaths) throw new Error("Search path is outside workspace. Set allowExternalPaths=true to request permission.");
+      if (!canAssert) {
+        throw new Error("Search requires a sessionID and host permission checks");
+      }
+    }
     const searchReal = safeRealpath(searchRoot);
     if (!searchReal) {
       throw new Error(`Search path does not exist: ${rawPath}`);
@@ -247,7 +273,7 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
       throw new Error(`Search path is not a directory: ${rawPath}`);
     }
 
-    const insideWorkspace = isPathInsideOrEqual(workspaceReal, searchReal);
+    const insideWorkspace = localRoot && isPathInsideOrEqual(workspaceReal, searchReal);
     if (!insideWorkspace && !cfg.allowExternalPaths) {
       throw new Error(
         `Search path is outside workspace: "${rawPath}" resolves to "${searchRoot}" (workspace "${workspaceDir}"). ` +
@@ -256,7 +282,7 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
     }
 
     // 2. 权限断言（内置语义：action="glob", resources=[pattern]；外部目录附加 external_directory）。拒绝绝不触发回退。
-    if (typeof ctx?.permission?.assert === "function" && typeof toolCtx?.sessionID === "string" && toolCtx.sessionID.length > 0) {
+    if (canAssert) {
       const permReq = {
         sessionID: toolCtx.sessionID,
         action: "glob",
@@ -273,13 +299,62 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
       if (typeof toolCtx.messageID === "string" && toolCtx.messageID && typeof toolCtx.id === "string" && toolCtx.id) {
         permReq.source = { type: "tool", messageID: toolCtx.messageID, id: toolCtx.id };
       }
+      if (advanced) await ctx.permission.assert({ ...permReq, action: "everything_search", resources: [searchReal], save: [searchReal] });
       await ctx.permission.assert(permReq);
       if (!insideWorkspace) {
-        const extReq = { ...permReq, action: "external_directory", resources: [searchRoot], metadata: { path: searchRoot, reason: "glob external path" } };
+        const extReq = { ...permReq, action: "external_directory", resources: [searchReal], save: [searchReal], metadata: { path: searchReal, reason: "external file search" } };
         await ctx.permission.assert(extReq);
       }
+    } else if (!insideWorkspace || advanced) {
+      throw new Error("Search requires a sessionID and host permission checks");
     }
+    toolCtx.signal?.throwIfAborted();
+    if (safeRealpath(searchRoot) !== searchReal) throw new Error("Search path changed during authorization");
+    return { searchRoot, searchReal };
+  }
 
+  async function search(input, toolCtx = {}) {
+    const selection = createSelection(input, cfg);
+    const { searchReal } = await authorize(input, toolCtx, "**", true);
+    if (!selection.limit) return { content: "No files found", metadata: {count: 0, truncated: false, backend: "none"} };
+    const deadline = createDeadline(cfg.timeoutMs, toolCtx.signal, "Everything search");
+    try {
+      const { query } = buildEverythingQuery(selection.pattern, searchReal);
+      const filter = {
+        selection, deadlineAt: deadline.deadlineAt, searchRoot: searchReal, searchReal,
+        workspaceDir: workspaceReal, workspaceReal, allowExternalPaths: cfg.allowExternalPaths,
+        matcher: compileGlob("**", { dot: input.hidden === true }), excludeDirs: cfg.excludeDirs,
+        gitignoreRules: cfg.respectGitignore ? loadGitignoreRules(searchReal) : [],
+      };
+      const files = input.type === "file";
+      const scoped = query + (files ? " file:" : input.type === "directory" ? " folder:" : "");
+      async function scan(min, max, probe = false) {
+        const remaining = deadline.deadlineAt - Date.now();
+        if (remaining <= 0) throw new Error("Everything search timed out");
+        let text = scoped;
+        if (files && min > 0) text += ` size:>=${min}`;
+        if (files && max < Number.MAX_SAFE_INTEGER) text += ` size:<=${max}`;
+        return runOneBackend("ipc", {query: text, root: searchReal, fetchCount: probe ? 256 : 1024,
+          signal: deadline.signal, timeoutMs: remaining, filter: {...filter, probe}});
+      }
+      const largest = files && input.sortBy === "size" && input.sortOrder === "desc";
+      const result = await scan(input.minSize, input.maxSize, largest);
+      if (result.needsBands) {
+        for (const { min, max } of sizeBands(input)) {
+          await scan(min, max);
+          if (selection.canStopAt(min)) break;
+        }
+      }
+      return selection.finish();
+    } catch (error) {
+      if (deadline.isTimedOut()) throw deadline.signal.reason;
+      throw error;
+    } finally {
+      deadline.clear();
+    }
+  }
+
+  async function runGlob(input, toolCtx, runtimeOpts, pattern, limit, searchRoot, searchReal) {
     if (limit === 0) {
       return {
         output: [],
@@ -402,7 +477,7 @@ export function createGlobExecutor({ ctx, cfg, workspaceDir }) {
   const wrappedExecute = async (input, toolCtx, runtimeOpts) => executeCore(input, toolCtx, runtimeOpts);
   wrappedExecute[SELF_EXECUTE] = true;
 
-  return { executeCore, wrappedExecute, state, workspaceDir, workspaceReal, cfg };
+  return { executeCore, search, wrappedExecute, state, workspaceDir, workspaceReal, cfg };
 }
 
 function formatBuiltinContent(output, workspaceDir) {

@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文**
 
-一个 OpenCode V2 插件（`0.1.0`）：用 Everything 索引后端（`ipc`、`http`、`es`）或本地 Rust 遍历后端（`native`）替代内置 `glob` 的实现，完全保留原生 `grep`。
+一个 OpenCode V2 插件（`0.1.0`）：用 Everything 索引后端（`ipc`、`http`、`es`）或本地 Rust 遍历后端（`native`）替代内置 `glob` 的实现（并增强其描述），同时新增独立的 `everything_search` 工具（固定走 Rust `ipc`，不走 `glob` 回退），完全保留原生 `grep`。
 
 - 纯 ESM JavaScript（`"type": "module"`），**零 npm 运行时依赖**（仅使用 Node 内置 `node:` 模块）。
 - Node.js **`>= 22.18.0`**。
@@ -14,14 +14,16 @@
 
 **做什么**
 
-- 仅替换 `glob` 工具的 `execute`：通过 `ctx.tool.transform` 的 `editor.update("glob", ...)` 原地覆盖，保留内置 `input`/`output` schema、`description`，并设置 `codemode: false`。仅当宿主不支持 `editor.update` 或 `glob` 尚未注册时退回 `editor.add`。
+- 替换 `glob` 工具的 `execute`：通过 `ctx.tool.transform` 的 `editor.update("glob", ...)` 原地覆盖，并将 `draft.description` 更新为 `DEFAULT_GLOB_DESCRIPTION`（引导关键词/大小/日期/排序走 `everything_search`、内容搜索走 `grep`、已知路径走 `read`），同时保留内置 `input`/`output` schema 并设置 `codemode: false`。仅当宿主不支持 `editor.update` 或 `glob` 尚未注册时退回 `editor.add`。
+- 通过 `editor.add` 新增独立的 `everything_search` 工具（`codemode: false`、`searchSchema`），固定直连 Rust `ipc` 后端（忽略 `options.backend`，不走 `glob` 的 `fallback`）。
 - 在进入后端/回退 `try/catch` **之前**执行参数校验、工作区边界检查与 `ctx.permission.assert`。权限拒绝、工作区外路径、非法参数、非法 glob 语法一律直接抛错——**绝不触发回退、绝不绕过权限**。
-- 提供四个具体后端（`ipc`、`native`、`http`、`es`）加 `auto` 模式，以及三种回退策略（`builtin`、`fast-walk`、`error`）。
+- 为 `glob` 提供四个具体后端（`ipc`、`native`、`http`、`es`）加 `auto` 模式，以及三种回退策略（`builtin`、`fast-walk`、`error`）。
+- 为两个工具分别挂接独立的内存统计器（`src/metrics.js`），返回 `metadata.count`、`metadata.elapsedMs`、`metadata.fallback` 与 `metadata.stats`（重载重置，不记录关键词或路径）。
 
 **不做什么**
 
 - **不碰 `grep`**：不注册、不覆盖、不包装 `grep`。
-- 不修改模型侧看到的原生 `glob` 参数与输出 schema。
+- 不修改模型侧看到的原生 `glob` `input`/`output` schema（仅增强 `description`）。
 - 不读取、不存储、不发送任何凭据（HTTP 后端不支持认证）。
 - 不修改 Everything 设置，不注册后台服务，不写磁盘索引，不缓存搜索结果。
 - 运行时不下载任何二进制；Rust crate（`serde`、`serde_json`，以及 Windows 下的 `windows-sys`）仅在源码构建时由 Cargo 拉取。
@@ -202,18 +204,86 @@ git clone https://github.com/lilixxs/opencode-everything-glob.git
 | `OPENCODE_EVERYTHING_GLOB_TIMEOUT_MS` | `timeoutMs` |
 | `OPENCODE_EVERYTHING_GLOB_DEBUG`（设为 `"1"`） | `debug` |
 
-### 工具调用参数（与原生 `glob` 一致）
+### 工具调用参数
+
+#### `glob`（保留原生 `input`/`output` schema，增强 `description`）
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `pattern` | `string`（必填） | Glob 模式，如 `**/*.ts`、`src/**/*.{ts,tsx}` |
-| `path` | `string`（可选） | 搜索目录，默认 `"."`（工作区根目录） |
+| `path` | `string`（可选） | 本地盘符下的搜索目录，默认 `"."`（工作区根目录）。两个工具均拒绝 UNC 和设备路径。 |
 | `hidden` | `boolean`（可选） | 是否包含点开头文件/目录，默认 `false` |
 | `limit` | `number`（可选） | 本次返回上限；向下取整并被 `maxResults` 封顶（为 `0` 时返回空且 `metadata.backend = "none"`） |
 
+#### `everything_search`（独立工具；固定 Rust `ipc`，不走 `glob` fallback）
+
+始终直连 Rust `ipc` 后端（需已构建 `native/target/release/everything-glob.exe` 且 Everything 主程序运行），忽略 `options.backend`，不进入 `options.fallback`。所有参数均为可选，拒绝未知字段（`additionalProperties: false`）。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `query` | `string` | 按文件名或目录名匹配字面子串，禁止 NUL。索引优先按简单扩展名粗筛，其次按不超过 128 个字符的简单关键词粗筛。插件在本地核对完整子串。 |
+| `extensions` | `string[]` | 文件扩展名数组，带或不带前导点均可（如 `["js", ".ts"]`）；拒绝空项、`/`、`\`、`\0` 及空白字符 |
+| `type` | `"file" \| "directory" \| "all"` | 返回条目类型（默认 `"all"`）。`"file"` 向 IPC 附加 `file:` 与 `size:` 边界（`minSize`/`maxSize`）；`"directory"` 仅附加 `folder:`（大小边界仅本地过滤）；`"all"` 均不附加（大小边界仅本地过滤）。 |
+| `minSize` / `maxSize` | `integer >= 0` | 文件大小下/上限（字节，含边界；`minSize <= maxSize`；仅在 `type: "file"` 时下发至 IPC，且始终在本地按 `stat.size` 复核） |
+| `modifiedAfter` / `modifiedBefore` | `string` | 修改时间下/上限（含边界）：ISO 日期（`YYYY-MM-DD`，UTC）或带时区 ISO 时间（`Z` 或 `±HH:MM` / `±HHMM`）；`modifiedAfter <= modifiedBefore` |
+| `sortBy` | `"name" \| "path" \| "size" \| "modified"` | 全局排序字段（默认 `"path"`） |
+| `sortOrder` | `"asc" \| "desc"` | 排序方向（默认 `"asc"`） |
+| `includeMetadata` | `boolean` | 为 `true` 时，每条命中输出一行 JSON，包含 `path`、`type`、`size` 和 `modified`（不追加截断提示行；无结果时仍返回 `"No files found"`）。通过 `metadata.truncated` 判断是否截断。默认 `false`。 |
+| `hidden` | `boolean` | 是否包含点开头文件/目录（默认 `false`） |
+| `path` | `string` | 搜索目录（默认 `"."`）。拒绝 UNC 与设备路径；外部目录需配置 `allowExternalPaths: true` 并获宿主授权。大范围分段规则见[最大文件示例与分段行为](#最大文件示例与分段行为)。 |
+| `limit` | `integer`（`0..maxResults`） | 严格整数上限（默认 `maxResults`；非整数或超出 `maxResults` 会报错；为 `0` 时返回空且 `metadata.backend = "none"`） |
+
+`everything_search` 同样应用 `excludeDirs`（无字面量路径段豁免，需搜索被排除目录时设 `excludeDirs: []`）、`respectGitignore`、`caseSensitive`、`maxOutputBytes` 与 `timeoutMs`，返回 `{ content, metadata }`（无 `output` 数组）。跨页全局 top-K 排序使用有界最大堆并以 `path` 升序稳定决胜。
+
+调用示例：
+
+```json
+{
+  "path": "src",
+  "query": "search",
+  "extensions": ["js", ".ts"],
+  "type": "file",
+  "minSize": 100,
+  "modifiedAfter": "2026-01-01T00:00:00Z",
+  "sortBy": "modified",
+  "sortOrder": "desc",
+  "includeMetadata": true,
+  "limit": 20
+}
+```
+
+当 `includeMetadata: true` 时，`content` 每行格式为 `{"path":"C:\\repo\\src\\search-options.js","type":"file","size":1234,"modified":"2026-01-02T03:04:05.000Z"}`。
+
+##### 最大文件示例与分段行为
+
+查找 `C:\` 最大的 50 个文件（外部目录：需配置 `allowExternalPaths: true`，并由宿主授予 `external_directory` 权限，且仍会断言 `everything_search` 与 `glob`）：
+
+```json
+{
+  "path": "C:\\",
+  "type": "file",
+  "sortBy": "size",
+  "sortOrder": "desc",
+  "includeMetadata": true,
+  "limit": 50
+}
+```
+
+- **触发条件**：**仅当**同时指定 `type: "file"`、`sortBy: "size"`、`sortOrder: "desc"` 时才启用大范围分段优化。先执行 256 条 IPC 探测页；若已覆盖全部候选则直接结束，否则丢弃探测结果，改按互斥的降序大小区间（从 `2^30` 每次减半至 `2^20`，按 `minSize..maxSize` 裁剪，最后合并至 `minSize`）通过 Everything `size:>=`/`size:<=` 逐段扫描。
+- **临界段并列处理**：每个区间都会完整扫描全部 IPC 分页后再调用 `canStopAt(min)`。仅当已见到至少 `limit + 1` 个有效匹配（`overflowed`）**且**当前第 K 项的实测 `fs.statSync` 大小 `>= min` 时才停止，因此临界大小上的并列文件会被完整评估，并按 `path` 升序稳定决胜。
+- **索引延迟**：Everything 索引可能滞后于刚写入或刚扩容的文件；若文件实测已变大但索引中的大小仍在被跳过的较低区间，可能漏选。已删除文件会在本地由 `fs.statSync` 过滤；索引偏大的条目在停止前也会按实测 `stat.size` 复核。
+- **其他排序与超时**：其余组合（`type` 非 `"file"`、`sortOrder: "asc"`，或按 `name`/`path`/`modified` 排序）不启用分段，可能扫描全部匹配 IPC 分页直至耗尽或触发 `timeoutMs` 超时。超时时请缩小 `path` 到子目录、补充 `query`/`extensions`、限定 `minSize`/`maxSize`（IPC `size:` 边界仅在 `type: "file"` 时生效）或调高 `timeoutMs`（上限 `120000`）。不承诺具体查询耗时或性能。
+
 ## 后端行为与 `auto` 条件
 
-可在工具返回结果的 `metadata.backend` 中确认实际后端：`"ipc"`、`"native"`、`"http"`、`"es"`、`"builtin"`、`"fast-walk"`，或 `"none"`（`limit === 0`）。`metadata.truncated` 表示达到 `limit` 或后端仍有更多候选。`metadata.skipped` 仅由 `native` 返回。
+可在 `glob` 与 `everything_search` 返回结果的 `metadata` 中查看运行时信息：
+
+- `metadata.backend`：`"ipc"`、`"native"`、`"http"`、`"es"`、`"builtin"`、`"fast-walk"`，或 `"none"`（`limit === 0`）。`everything_search` 仅返回 `"ipc"` 或 `"none"`。
+- `metadata.count`：本次返回条目数。
+- `metadata.elapsedMs`：本次调用耗时（毫秒，保留两位小数）。
+- `metadata.fallback`：布尔值，表示是否触发回退（`metadata.fallbackReason !== undefined`）。
+- `metadata.stats`：`{ calls, failures, fallbacks, hits, elapsedMs, backends }`，按**工作区和工具**在内存中独立累计（`src/metrics.js`，每次返回新快照，不会修改先前快照），重载/重启后重置；仅记录数值计数与各后端调用次数（含 `limit === 0` 时的 `"none"`，不记录关键词、路径、错误信息或结果内容）。抛错时会累计 `calls`、`failures` 与 `elapsedMs`，不返回 metadata。
+- `metadata.truncated`：`glob` 在本地命中超过 `limit` 或凑满 `limit`（`limit > 0`）且后端仍有更多候选时为 `true`；`everything_search` 仅在 `limit > 0` 且观察到至少 `limit + 1` 个有效匹配时为 `true`。`metadata.skipped` 仅由 `native` 返回。
 
 | 模式 | 需 Rust 二进制 | 需 Everything | 行为与探测顺序 | 失败时回退 |
 |---|---|---|---|---|
@@ -259,7 +329,7 @@ git clone https://github.com/lilixxs/opencode-everything-glob.git
 
 1. 校验 `pattern`（非空字符串）、`limit`（有限非负数，截断至 `maxResults`）与 `path`（支持 `file://` 转本地路径；拒绝其他长度 > 1 的 URI scheme 以及 `C:foo` 类盘符相对路径；目标必须存在且为目录）。
 2. 默认 `allowExternalPaths: false` 时，`path` 的 `realpath` 若超出 `workspaceReal` 直接抛错。
-3. 当 `ctx.permission.assert` 可用且 `toolCtx.sessionID` 为非空字符串时，先断言 `action: "glob"`、`resources: [pattern]`。若启用了 `allowExternalPaths: true` 且 `path` 在工作区外，额外断言 `action: "external_directory"`、`resources: [searchRoot]`。拒绝直接抛错。
+3. 当 `ctx.permission.assert` 可用且 `toolCtx.sessionID` 为非空字符串时，`glob` 断言 `action: "glob"`、`resources: [pattern]`。`everything_search` 会先断言 `action: "everything_search"`、`resources: [searchReal]`（`save: [searchReal]`），再断言 `action: "glob"`（`resources: ["**"]`）。两工具在启用 `allowExternalPaths: true` 且 `path` 位于工作区外时，都会按真实目录额外断言 `action: "external_directory"`、`resources: [searchReal]`（`save: [searchReal]`）。若缺少非空 `sessionID` 或宿主 `ctx.permission.assert`，外部路径搜索（以及工作区内的所有 `everything_search` 调用）会直接抛错；权限拒绝直接抛错。
 4. 非法 glob 模式（`GlobPatternError`）直接抛错。
 5. 所有后端返回的候选均须经过 `src/filter.js`：位于 `searchRoot` 内（非其自身）、默认位于 `workspaceDir` 内、通过 `fs.statSync` 存在性检查，并以 `safeRealpath` 对 `searchReal` 及（默认）`workspaceReal` 二次校验，防止符号链接/联接点逃逸。
 
@@ -277,11 +347,11 @@ git clone https://github.com/lilixxs/opencode-everything-glob.git
 
 ## 工作原理（简述）
 
-1. 校验 `pattern`、`path`、`limit`，解析 `searchRoot`/`searchReal` 并检查工作区边界。
-2. 断言 `action: "glob"`（工作区外额外断言 `external_directory`），失败直接抛错。
-3. 路由至 `native`，或进入 `runEverythingStage`（`ipc` / `http` / `es` / `auto`，支持 `probeCacheMs` 与共享 `timeoutMs` 预算）。`ipc` 与 `native` 共用 4 并发 / 64 队列与 1.5 秒空闲 Rust 进程。
-4. 在 `src/filter.js` 中统一过滤与格式化（边界、`realpath`、`statSync`、去重；非 `native` 后端同时执行精确 glob 匹配、`excludeDirs`、`respectGitignore`）。
-5. 后端失败（且调用方未取消）时执行 `fallback`（`builtin`、`fast-walk` 或 `error`）。
+1. 校验工具参数（`glob`，或经 `createSelection` 校验 `everything_search`），解析 `searchRoot`/`searchReal` 并检查工作区边界。
+2. 断言权限（`glob`；`everything_search` 额外断言 `everything_search`；工作区外按 `searchReal` 额外断言 `external_directory`），失败直接抛错。
+3. `glob` 路由至 `native` 或 `runEverythingStage`（`ipc` / `http` / `es` / `auto`，支持 `probeCacheMs` 与共享 `timeoutMs` 预算）；`everything_search` 直接调用 `runOneBackend("ipc", ...)`，不走 `glob` fallback。`ipc` 与 `native` 共用 4 并发 / 64 队列与 1.5 秒空闲 Rust 进程。
+4. 在 `src/filter.js` 中统一过滤与格式化（边界、`realpath`、`statSync`、去重；非 `native` 后端同时执行精确 glob 匹配、`excludeDirs`、`respectGitignore`；`everything_search` 通过 `selection` 有界最大堆跨页排序）。
+5. `glob` 后端失败（且调用方未取消）时执行 `fallback`（`builtin`、`fast-walk` 或 `error`）。两个工具均经 `createMeter()` 包装，附加 `count`、`elapsedMs`、`fallback` 与 `stats`。
 
 ## 命令与测试
 

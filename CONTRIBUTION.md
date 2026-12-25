@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./CONTRIBUTION.zh-CN.md)
 
-Windows-only OpenCode V2 plugin (`"os": ["win32"]` in `package.json`) that replaces the built-in `glob` tool with Everything (`ipc` / `http` / `es`) or local Rust traversal (`native`), leaving native `grep` untouched.
+Windows-only OpenCode V2 plugin (`"os": ["win32"]` in `package.json`) that replaces the built-in `glob` tool (with an enhanced description) with Everything (`ipc` / `http` / `es`) or local Rust traversal (`native`) and adds an independent `everything_search` tool (fixed Rust `ipc`, no `glob` fallback), leaving native `grep` untouched.
 
 ## Submitting Issues
 
@@ -38,10 +38,11 @@ cargo clippy --manifest-path native/Cargo.toml --locked --all-targets
 
 | Path | Role |
 |---|---|
-| `index.js`, `src/index.js` | OpenCode V2 entry (`{ id, setup }`); replaces `glob` via `editor.update("glob", ...)` (fallback `editor.add`), captures original `execute`, returns cleanup |
+| `index.js`, `src/index.js` | OpenCode V2 entry (`{ id, setup }`); replaces `glob` via `editor.update("glob", ...)` and sets `DEFAULT_GLOB_DESCRIPTION` (preserves `input`/`output` schemas; fallback `editor.add`), registers `everything_search` via `editor.add`, wraps both tools with independent `createMeter()` instances, captures original `execute`, returns cleanup |
 | `src/config.js` | `DEFAULTS` and `normalizeOptions()` (`options` > `OPENCODE_EVERYTHING_GLOB_*` > defaults); warns and falls back on invalid values |
-| `src/executor.js` | Input/boundary checks, `ctx.permission.assert`, backend selection (`auto` / `ipc` / `http` / `es` / `native`), `ipc` paging, and `fallback` with `AsyncLocalStorage` guard |
-| `src/filter.js`, `src/ignore.js`, `src/walk.js` | Dual scope + `realpath` escape filtering, output formatting, basic root `.gitignore`, and `fast-walk` BFS fallback |
+| `src/executor.js` | `DEFAULT_GLOB_DESCRIPTION`, input/boundary checks, `authorize()` (`ctx.permission.assert`: `glob`, plus `everything_search` for the search tool and `external_directory` with `searchReal` for external paths), backend selection (`auto` / `ipc` / `http` / `es` / `native`), `ipc` paging, `search()` (fixed Rust `ipc`, no `glob` fallback), and `fallback` with `AsyncLocalStorage` guard |
+| `src/search-options.js`, `src/metrics.js` | `searchSchema`, `sizeBands()`, and `createSelection()` (strict validation, local filtering, bounded max-heap cross-page top-K sorting, `canStopAt()` early stop, JSON line formatting); `createMeter()` (per-workspace per-tool in-memory stats without keywords/paths) |
+| `src/filter.js`, `src/ignore.js`, `src/walk.js` | Dual scope + `realpath` escape filtering (optional `selection` hook for `everything_search`), output formatting, basic root `.gitignore`, and `fast-walk` BFS fallback |
 | `src/glob.js`, `src/query.js`, `src/util.js`, `src/selftest.js` | Glob compiler, Everything query builder (`narrow` prefix for `ipc`), path/deadline utilities, optional self-test RPC |
 | `src/backends/{http,es,native}.js`, `src/native-queue.js` | HTTP, `es.exe`, and Rust line-protocol backends; shared cross-workspace concurrency gate for `native` and `ipc` |
 | `native/src/{main,windows,matcher,ipc}.rs` | Stdin/stdout NDJSON helper dispatching local Win32 traversal (`windows.rs`, `matcher.rs`) and Everything `WM_COPYDATA` IPC (`ipc.rs`) |
@@ -54,13 +55,20 @@ Note on `auto` backend detection in `src/executor.js`: it checks **normalized** 
 
 | Command | Requires binary | Requires Everything | Scope & conditions |
 |---|---|---|---|
-| `npm test` | No | No | Runs `test/*.test.js`. `test/native-bridge.test.js` runs offline via `NODE_OPTIONS` preload mock. In `test/native.test.js`, 3 tests always run and **8 tests skip** when `nativeAvailable()` is `false` (none require live Everything) |
+| `npm test` | No | No | Runs `test/*.test.js` (including `search-bands.test.js`, `search-options.test.js`, `search-tool.test.js`). `test/native-bridge.test.js` runs offline via `NODE_OPTIONS` preload mock. In `test/native.test.js`, 3 tests always run and **8 tests skip** when `nativeAvailable()` is `false` (none require live Everything) |
 | `npm run test:native` | Yes (builds first) | No | Builds release binary, runs `cargo test --locked` (`main.rs`, `matcher.rs`, `ipc.rs`), then `test/native*.test.js` only (skips other JS test files) |
-| `npm run test:isolated` | Optional | No (`--live-ipc`: yes) | Runs 4 mock/fallback scenarios; adds `rust-native` if `nativeAvailable()`, and `rust-ipc` only with `--live-ipc` (needs running default Everything GUI indexing temp workspace). Script hardcodes a local OpenChamber OpenCode Server path — review/adjust before running elsewhere. Logs redact server password as `[REDACTED]` |
+| `npm run test:isolated` | Optional | No (`--live-ipc`: yes) | Runs 4 mock/fallback scenarios; adds `rust-native` if `nativeAvailable()`, and `rust-ipc` only with `--live-ipc` (needs running default Everything GUI indexing temp workspace; enables `checkSearch` to verify `everything_search` plus external-path deny/allow). Script hardcodes a local OpenChamber OpenCode Server path — review/adjust before running elsewhere. Logs redact server password as `[REDACTED]` |
 | `npm run bench:native [dirs]` | Yes (no auto-build) | No | Compares Rust `native` vs. JS `searchFastWalk` on a temp tree (`dirs * 100` empty files, default `dirs=100`); verifies match sets and deletes temp files |
 | `npm run bench:ipc [esPath]` | Yes (no auto-build) | Yes (default GUI) | Compares Rust `ipc` vs. `es.exe` on existing `native/src` (`*.rs`) to avoid new-file index latency; verifies results against `fs.readdirSync` |
 
 Run `npm run build:native` before either benchmark script.
+
+Additional `everything_search` test coverage (all JS tests below run offline without the Rust binary or live Everything):
+
+- `test/search-bands.test.js` (2 tests): `sizeBands()` contiguous non-overlapping byte bands with no gaps across edge ranges; top-50 largest-file scan stops before reading small files while preserving path-ascending tie-breaks and `metadata.truncated`; `canStopAt()` stays `false` when exact-full or when the heap top is below the band floor (stale index) and turns `true` once `overflowed` and covered.
+- `test/search-options.test.js` (17 tests): `createSelection()` strict parameter validation (unknown keys, invalid bounds/dates/missing timezone, non-clamping `limit`), Everything coarse-query `pattern` generation without injecting unsafe keywords, literal basename `query`, `extensions`, `type`, inclusive `minSize`/`maxSize` and ISO `modifiedAfter`/`modifiedBefore` bounds, `caseSensitive`, `sortBy` × `sortOrder` with path-ascending tie-break, global top-K and deduplication, `includeMetadata` JSON lines (truncation marked only in `metadata.truncated`), `maxOutputBytes` error, empty results, passed `fs.Stats` reuse, and combined filters.
+- `test/search-tool.test.js` (4 tests): sub-millisecond `mtimeMs` rounding alignment, default out-of-workspace / Windows UNC / missing-permission rejection and registry cleanup on dispose, junction `realpath` authorization order (`everything_search` → `glob` → `external_directory`) with no fallback on any denial and no path/keyword leak in stats, and per-tool isolated `metadata.stats` (no `output` field on `everything_search`).
+- `--live-ipc` (`rust-ipc` scenario in `scripts/test-isolated-server.mjs` + `src/selftest.js`): startup self-test checks `globDescriptionUpdated` and `searchPresent`; RPC `selftest` runs with `checkSearch: true` and `allowExternalPaths: true` (via `backend: "auto"`, `fallback: "error"`), verifies workspace `everything_search` (`count: 2`, `backend: "ipc"`, `stats.hits: 2`, descending name order `beta.ts` before `alpha.ts`), confirms the first session (`external_directory: "deny"`) fails with an `external_directory` error and no `externalCount`, and creates a second session (`external_directory: "allow"`) verifying `authorizedCount === 1`. Note: `callSelfTest` retries only `rpc.unavailable` (up to 5 times, 200 ms apart) after session creation.
 
 ## CI Scope
 
@@ -72,8 +80,9 @@ CI does **not** run `test:isolated` (or `--live-ipc`), live Everything tests, be
 
 - Pure ESM (`node:*` only, no npm deps); keep Rust deps minimal and `native/src/matcher.rs` pure `std`.
 - Match existing conventions: Chinese comments, English identifiers, and built-in `glob` schema/output semantics.
-- **Only `glob`, never `grep`**: do not register, override, or wrap `grep`.
-- **Permissions and boundaries**: keep `ctx.permission.assert` (and `external_directory` for external paths) before backend calls; denial, out-of-workspace rejection, and abort must never trigger fallback. Keep dual scope + `realpath` validation in `src/filter.js` and reparse-point skipping in `native/src/windows.rs`.
+- **Only `glob` and `everything_search`, never `grep`**: do not register, override, or wrap `grep`.
+- **Permissions and boundaries**: keep `ctx.permission.assert` (and `external_directory` with `searchReal` for external paths) before backend calls; both tools require `allowExternalPaths: true`, `sessionID`, and host permission checks for external paths, and `everything_search` always requires `sessionID` + `everything_search`/`glob` permissions and runs fixed Rust `ipc` without `glob` fallback. Denial, out-of-workspace rejection, and abort must never trigger fallback. Keep dual scope + `realpath` validation in `src/filter.js` and reparse-point skipping in `native/src/windows.rs`.
+- **Metrics privacy**: `src/metrics.js` accumulates numeric counters per workspace and per tool in memory only; never record keywords, paths, errors, or results.
 - **Timeouts, fallback, and filtering**: keep `timeoutMs` and `fallback` (`builtin` delegates only via captured original `execute` with `AsyncLocalStorage` re-entrancy guard). Everything results are a superset requiring local exact matching in `src/filter.js`; `native` results are still re-validated for scope, type, and `realpath`.
 
 ## Pull Request Process

@@ -2,15 +2,13 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { briefError } from "./util.js";
 
-/**
- * 从真实工具注册表获取当前注册的 glob 工具项并直接调用其 execute（不经模型）。
- */
-async function executeRegisteredGlob(ctx, input, sessionInfo = {}) {
+// 直接调用宿主已注册的工具，不经模型。
+async function executeRegisteredTool(ctx, input, sessionInfo = {}, name = "glob") {
   const rawList = await ctx.tool.list();
   const list = Array.isArray(rawList) ? rawList : Array.isArray(rawList?.data) ? rawList.data : [];
-  const globEntry = list.find((t) => t?.name === "glob");
-  if (!globEntry || typeof globEntry.execute !== "function") {
-    throw new Error("Registered glob tool execute is missing in ctx.tool.list()");
+  const entry = list.find((t) => t?.name === name);
+  if (!entry || typeof entry.execute !== "function") {
+    throw new Error(`Registered ${name} tool execute is missing in ctx.tool.list()`);
   }
   const toolCtx = {
     messageID: sessionInfo.messageID ?? "msg_selftest",
@@ -21,9 +19,9 @@ async function executeRegisteredGlob(ctx, input, sessionInfo = {}) {
   if (sessionInfo.sessionID) toolCtx.sessionID = sessionInfo.sessionID;
   if (sessionInfo.agent) toolCtx.agent = sessionInfo.agent;
 
-  const res = await globEntry.execute(input, toolCtx);
+  const res = await entry.execute(input, toolCtx);
   return {
-    count: Array.isArray(res?.output) ? res.output.length : null,
+    count: Array.isArray(res?.output) ? res.output.length : res?.metadata?.count ?? null,
     entries: Array.isArray(res?.output) ? res.output.slice(0, 30) : null,
     contentPreview: typeof res?.content === "string" ? res.content.slice(0, 1200) : null,
     metadata: res?.metadata ?? null,
@@ -52,12 +50,25 @@ export async function registerSelfTestRpc({ ctx, workspaceDir, executeCore }) {
           const out = { ok: false, workspaceDir };
           try {
             const pattern = typeof input?.pattern === "string" && input.pattern ? input.pattern : "**/*.ts";
-            out.registered = await executeRegisteredGlob(ctx, { pattern }, input ?? {});
+            out.registered = await executeRegisteredTool(ctx, { pattern }, input ?? {});
+            if (input?.checkSearch) {
+              out.search = await executeRegisteredTool(ctx, {
+                query: "a", extensions: ["ts"], type: "file", minSize: 1, maxSize: 100,
+                modifiedAfter: "2000-01-01T00:00:00Z", sortBy: "name", sortOrder: "desc", includeMetadata: true,
+              }, input, "everything_search");
+              const external = { path: "../outside-workspace", query: "leak-me", type: "file" };
+              try {
+                const allowed = await executeRegisteredTool(ctx, external, input, "everything_search");
+                out.externalCount = allowed.count;
+              } catch (error) {
+                out.externalError = briefError(error);
+              }
+            }
             try {
               await executeCore({ pattern: "**/*", path: ".." }, {});
               out.outsidePathRejected = false;
             } catch (err) {
-              out.outsidePathRejected = briefError(err).includes("outside workspace");
+              out.outsidePathRejected = /outside workspace|requires a sessionID/.test(briefError(err));
             }
             out.ok = (out.registered.count ?? 0) >= 1 && out.outsidePathRejected === true;
           } catch (err) {
@@ -93,6 +104,8 @@ export async function runInServerSelfTest({ ctx, workspaceDir, cfg, executeCore 
       const grepEntry = list.find((t) => t?.name === "grep");
       report.checks.toolNames = names;
       report.checks.globPresent = Boolean(list.find((t) => t?.name === "glob"));
+      report.checks.globDescriptionUpdated = list.some(t => t?.name === "glob" && t.description?.includes("Everything"));
+      report.checks.searchPresent = list.some(t => t?.name === "everything_search" && typeof t.execute === "function");
       report.checks.grepPresent = Boolean(grepEntry);
       report.checks.grepIsBuiltin = Boolean(
         grepEntry && typeof grepEntry.description === "string" && grepEntry.description.includes("ripgrep"),
@@ -102,7 +115,7 @@ export async function runInServerSelfTest({ ctx, workspaceDir, cfg, executeCore 
     }
 
     try {
-      report.checks.registeredGlobResult = await executeRegisteredGlob(
+      report.checks.registeredGlobResult = await executeRegisteredTool(
         ctx,
         { pattern: cfg.selfTest.pattern, ...(cfg.selfTest.fixtureRel ? { path: cfg.selfTest.fixtureRel } : {}) },
         {},
@@ -117,7 +130,7 @@ export async function runInServerSelfTest({ ctx, workspaceDir, cfg, executeCore 
       await executeCore({ pattern: "**/*", path: ".." }, {});
       report.checks.outsidePathRejected = false;
     } catch (err) {
-      report.checks.outsidePathRejected = briefError(err).includes("outside workspace");
+      report.checks.outsidePathRejected = /outside workspace|requires a sessionID/.test(briefError(err));
       report.checks.outsidePathError = briefError(err);
     }
 
@@ -128,6 +141,8 @@ export async function runInServerSelfTest({ ctx, workspaceDir, cfg, executeCore 
     const checks = report.checks;
     report.ok =
       checks.globPresent === true &&
+      checks.globDescriptionUpdated === true &&
+      checks.searchPresent === true &&
       checks.grepPresent === true &&
       checks.grepIsBuiltin === true &&
       checks.registeredExecCaptured === true &&

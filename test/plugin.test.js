@@ -54,7 +54,7 @@ test("只替换 glob、不动 grep，并保留内置 input/output schema 与 cod
   const origGrep = getGrep();
   const cleanup = await plugin.setup(ctx);
   const globTool = getGlob();
-  assert.equal(globTool.description, 'Search file paths using a glob pattern (examples: "**/*.ts", "src/**/*.tsx").');
+  assert.match(globTool.description, /Everything.*Prefer glob.*everything_search/);
   assert.deepEqual(globTool.input, { marker: "glob-input-effect-schema" });
   assert.deepEqual(globTool.output, { marker: "glob-output-effect-schema" });
   assert.equal(globTool.options.codemode, false);
