@@ -2,86 +2,84 @@
 
 **English** | [简体中文](./CONTRIBUTION.zh-CN.md)
 
-Thank you for your interest in `opencode-everything-glob`. This project is a thin OpenCode V2 plugin: it replaces the built-in `glob` tool with **Everything** (HTTP Server or `es.exe`) and **never touches the native `grep`**. Issues and PRs are welcome.
+Windows-only OpenCode V2 plugin (`"os": ["win32"]` in `package.json`) that replaces the built-in `glob` tool with Everything (`ipc` / `http` / `es`) or local Rust traversal (`native`), leaving native `grep` untouched.
 
 ## Submitting Issues
 
-Please provide the following information up front whenever possible; issues missing key details may be impossible to reproduce:
-
 | Item | Description |
 |---|---|
-| Symptom | Expected behavior vs. actual behavior, full error messages / log excerpts |
-| OpenCode version | For example, the output of `serve.mjs --version` (e.g. `2.6.6`), plus the OpenChamber / OpenCode desktop version |
-| Everything version and installation form | Everything 1.4 / 1.5a, whether it runs as a `-svc` service, whether the HTTP Server plugin is installed, whether `es.exe` is on PATH |
-| backend configuration | `backend` (`auto` / `http` / `es`), `httpUrl` or `esPath`, `fallback`, `maxResults`, `timeoutMs`, etc. (see `DEFAULTS` in `src/config.js`) |
-| Reproduction steps | Minimal steps, the triggering pattern, and the working directory layout (sanitized) |
+| Symptom | Expected vs. actual behavior and sanitized error/log excerpts |
+| Runtime | Windows version, Node.js version, OpenCode/OpenChamber version (`serve.mjs --version`) |
+| Rust & binary | Rust/Cargo version, MSVC/GNU toolchain, whether `native/target/release/everything-glob.exe` exists |
+| Everything | Version (1.4/1.5), GUI vs. `-svc` only, instance name, HTTP plugin / `es.exe` status |
+| Config & repro | Relevant `options` (see `src/config.js`), minimal pattern, sanitized workspace layout |
 
-**Security reminder: do not paste tokens, passwords, API keys, or other sensitive information into Issues, PRs, or logs.** If you need to attach logs, sanitize them first (the plugin's own isolated-test logs redact passwords as `[REDACTED]`; please follow the same practice).
+Never paste tokens, passwords, API keys, or personal paths into issues, PRs, or logs.
 
-## Local Setup
+## Local Setup & Build
 
-1. Fork and clone this repository.
-2. Node.js **>= 22.18.0** (see `engines.node` in `package.json`).
-3. **No runtime third-party dependencies**: rely on `package.json` — this project declares no `dependencies` and uses only Node's built-in `node:` modules, so it runs without `npm install` (adding runtime dependencies is discouraged; see "Code Style" below).
-4. Run the tests:
+- **Prerequisites**: Windows, Node.js **>= 22.18.0**, zero npm runtime/dev dependencies (`package.json` uses only `node:` built-ins; no `npm install` needed).
+- **Rust toolchain** (optional, required for `native` and `ipc`): Rust stable **>= 1.85** (edition 2021, `native/Cargo.toml`), Cargo, and a Windows linker (MSVC or GNU). Crate dependencies: `serde`, `serde_json`, and Windows-only `windows-sys`.
+- **Build**: `npm run build:native` runs `node scripts/cargo.mjs build`, executing `cargo build --release --locked --target-dir target` inside `native/` (falls back to `<CARGO_HOME>/bin/cargo.exe` or `~/.cargo/bin/cargo.exe` if `cargo` returns `ENOENT`).
+  - Produces `native/target/release/everything-glob.exe` (shared by `native` and `ipc`), ignored by `.gitignore`.
+  - Keep `native/Cargo.lock` synced when changing `native/Cargo.toml` (`--locked` is enforced).
+  - `src/backends/native.js` locates this fixed default path and does not expose a configurable binary path.
 
-   ```powershell
-   npm test              # node --test test/*.test.js (unit/integration tests, see the test/ directory)
-   npm run test:isolated # node scripts/test-isolated-server.mjs
-   ```
+## Formatting & Static Checks
 
-   Note that `test:isolated` is not a purely offline test: `scripts/test-isolated-server.mjs` hardcodes the path to a locally installed OpenChamber built-in OpenCode Server (`serve.mjs` / `OpenCode.exe`) and requires a Windows environment. Before running it on another machine, read the script to confirm the paths, or rely on `npm test` alone. The isolated test uses a mock Everything (both HTTP and `es` are simulated locally), but it really launches an isolated OpenCode Server instance and verifies plugin registration, that grep is untouched, and that paths outside the workspace are rejected.
+No JS/Rust linter or formatter is configured in `package.json`, `.github/workflows/native.yml`, `rustfmt.toml`, or `clippy.toml`. For Rust edits, you can run these checks manually if installed:
 
-## Repository Layout & `src/` Modules
+```powershell
+cargo fmt --manifest-path native/Cargo.toml -- --check
+cargo clippy --manifest-path native/Cargo.toml --locked --all-targets
+```
 
-The root `index.js` is the OpenCode V2 default export (`{ id, setup }`, re-exporting several APIs). Under `src/`, modules are split by responsibility:
+## Key Modules
 
-| File | Responsibility |
+| Path | Role |
 |---|---|
-| `src/index.js` | Plugin entry `setup()`: merges config, replaces `execute` in place via `editor.update("glob", ...)` from `ctx.tool.transform`, captures the built-in glob as the `builtin` fallback reference, registers the self-test RPC, and returns a cleanup function; also exports the `createPlugin()` factory |
-| `src/config.js` | Configuration normalization: priority options > environment variables (`OPENCODE_EVERYTHING_GLOB_*`) > defaults (`DEFAULTS`); invalid values fall back to defaults and are recorded in `warnings` instead of throwing |
-| `src/glob.js` | Zero-dependency glob matcher: `*`, `**`, `?`, `{a,b}` (including nesting), `[abc]` / `[!abc]`; `dot: false` by default; limits expansion counts and pattern length to avoid ReDoS |
-| `src/query.js` | Builds Everything search expressions (coarse superset pre-filtering, character-entity escaping) and computes the backend fetch count; exact matching is done by a second local glob-regex filter pass |
-| `src/backends/http.js` | Everything HTTP Server backend: constructs the search URL (`search`/`count`/`json`/`path_column=1`, etc.) and issues the request; rejects URLs containing credentials |
-| `src/backends/es.js` | `es.exe` backend: strict array argument passing, never through a shell; forces UTF-8 output and `-txt` full-path columns, etc., to avoid es.ini pollution |
-| `src/executor.js` | Core glob execution: input validation, `ctx.permission.assert` permission assertion, backend selection and fallback (`builtin` / `fast-walk` / `error`), `AsyncLocalStorage` re-entrancy guard, timeout and cache |
-| `src/filter.js` | Unified candidate-path filtering: dual scope checks against the workspace and the given `path`, realpath-based symlink/junction escape prevention, excluded directories, gitignore, on-disk existence verification, output formatting |
-| `src/ignore.js` | `.gitignore` basic rule parsing (not full gitignore semantics; see the file header comment) |
-| `src/walk.js` | Local fallback traversal (`fallback: "fast-walk"`): directory walk + excluded-directory detection |
-| `src/util.js` | Path utilities: `isPathInsideOrEqual`, safe `realpath`, deadline creation, error summaries |
-| `src/selftest.js` | Server-side self-test: takes the registered glob from the real tool registry and calls it directly (bypassing model inference) |
+| `index.js`, `src/index.js` | OpenCode V2 entry (`{ id, setup }`); replaces `glob` via `editor.update("glob", ...)` (fallback `editor.add`), captures original `execute`, returns cleanup |
+| `src/config.js` | `DEFAULTS` and `normalizeOptions()` (`options` > `OPENCODE_EVERYTHING_GLOB_*` > defaults); warns and falls back on invalid values |
+| `src/executor.js` | Input/boundary checks, `ctx.permission.assert`, backend selection (`auto` / `ipc` / `http` / `es` / `native`), `ipc` paging, and `fallback` with `AsyncLocalStorage` guard |
+| `src/filter.js`, `src/ignore.js`, `src/walk.js` | Dual scope + `realpath` escape filtering, output formatting, basic root `.gitignore`, and `fast-walk` BFS fallback |
+| `src/glob.js`, `src/query.js`, `src/util.js`, `src/selftest.js` | Glob compiler, Everything query builder (`narrow` prefix for `ipc`), path/deadline utilities, optional self-test RPC |
+| `src/backends/{http,es,native}.js`, `src/native-queue.js` | HTTP, `es.exe`, and Rust line-protocol backends; shared cross-workspace concurrency gate for `native` and `ipc` |
+| `native/src/{main,windows,matcher,ipc}.rs` | Stdin/stdout NDJSON helper dispatching local Win32 traversal (`windows.rs`, `matcher.rs`) and Everything `WM_COPYDATA` IPC (`ipc.rs`) |
+| `scripts/` | `cargo.mjs` (Cargo wrapper), `bench-native.mjs`, `bench-ipc.mjs`, `test-isolated-server.mjs` |
+| `test/` | Offline/mocked JS tests, `native-bridge.test.js` (mock preload), and `native.test.js` (mixed unconditional and binary-gated tests) |
 
-Tests live in `test/` (e.g. `glob.test.js`, `http-backend.test.js`, `es-backend.test.js`, `query-config.test.js`, `walk-ignore.test.js`, `plugin.test.js`).
+Note on `auto` backend detection in `src/executor.js`: it checks **normalized** values (`esPath !== "es.exe"`, `esArgsPrefix.length > 0`, `esInstance`, `httpUrl !== "http://127.0.0.1:8080"`). Explicitly passing `esPath: "es.exe"` does **not** disable `ipc`, while explicitly passing the default `httpUrl: "http://127.0.0.1:8080"` is normalized with a trailing `/` and therefore skips `ipc`.
 
-## Code Style
+## Testing & Benchmarks
 
-- **Pure ESM** (`"type": "module"` in `package.json`); only Node built-in `node:*` modules are used.
-- **No runtime third-party dependencies**; `package.json` is the source of truth (no `dependencies` field). If you believe a new dependency is genuinely necessary, explain the reasoning separately in your PR — by default it will be rejected.
-- Comment language matches the existing code: comments are written in Chinese and identifiers in English; see existing files for the JSDoc style.
-- Keep behavior aligned with the built-in tool's semantics (input/output schema, output text format); do not sneak in unrelated behavior changes.
+| Command | Requires binary | Requires Everything | Scope & conditions |
+|---|---|---|---|
+| `npm test` | No | No | Runs `test/*.test.js`. `test/native-bridge.test.js` runs offline via `NODE_OPTIONS` preload mock. In `test/native.test.js`, 3 tests always run and **8 tests skip** when `nativeAvailable()` is `false` (none require live Everything) |
+| `npm run test:native` | Yes (builds first) | No | Builds release binary, runs `cargo test --locked` (`main.rs`, `matcher.rs`, `ipc.rs`), then `test/native*.test.js` only (skips other JS test files) |
+| `npm run test:isolated` | Optional | No (`--live-ipc`: yes) | Runs 4 mock/fallback scenarios; adds `rust-native` if `nativeAvailable()`, and `rust-ipc` only with `--live-ipc` (needs running default Everything GUI indexing temp workspace). Script hardcodes a local OpenChamber OpenCode Server path — review/adjust before running elsewhere. Logs redact server password as `[REDACTED]` |
+| `npm run bench:native [dirs]` | Yes (no auto-build) | No | Compares Rust `native` vs. JS `searchFastWalk` on a temp tree (`dirs * 100` empty files, default `dirs=100`); verifies match sets and deletes temp files |
+| `npm run bench:ipc [esPath]` | Yes (no auto-build) | Yes (default GUI) | Compares Rust `ipc` vs. `es.exe` on existing `native/src` (`*.rs`) to avoid new-file index latency; verifies results against `fs.readdirSync` |
 
-## Non-Negotiable Rules
+Run `npm run build:native` before either benchmark script.
 
-The following constraints are the reason this plugin exists; a PR violating any of them will not be merged:
+## CI Scope
 
-1. **Only `glob` is covered; never touch `grep`**: do not register, override, or wrap `grep`.
-2. **Keep the native permission check**: every call must first execute `ctx.permission.assert(...)` exactly as the native tool does; **permission denial, rejection of an out-of-workspace `path`, etc. must never trigger a fallback**, and no fallback path may bypass permissions.
-3. **Workspace path restriction + symlink escape prevention**: by default only paths inside the workspace may be searched; candidate paths must lie within both the resolved `path` directory and the workspace, and be re-validated via `realpath`. External paths are allowed only when `allowExternalPaths` is explicitly enabled.
-4. **Timeout and fallback safeguards must be preserved**: the `timeoutMs` timeout and the `fallback` mechanism (`builtin` / `fast-walk` / `error`) must not be removed or weakened; `fallback: "builtin"` may only delegate through the original built-in execute reference captured before replacement, never through recursive invocation by tool name.
-5. Everything results are only a **superset**; they must pass local exact glob filtering before being returned.
+`.github/workflows/native.yml` (`Native search`) runs on `push` and `pull_request` on `windows-latest` with Node `22.x` and `rustup default stable`: it executes `npm run test:native` (builds binary, so `nativeAvailable()`-gated tests run) followed by `npm test`.
+
+CI does **not** run `test:isolated` (or `--live-ipc`), live Everything tests, benchmarks, formatting/static checks, non-Windows jobs, or binary publishing.
+
+## Code Style & Safety Constraints
+
+- Pure ESM (`node:*` only, no npm deps); keep Rust deps minimal and `native/src/matcher.rs` pure `std`.
+- Match existing conventions: Chinese comments, English identifiers, and built-in `glob` schema/output semantics.
+- **Only `glob`, never `grep`**: do not register, override, or wrap `grep`.
+- **Permissions and boundaries**: keep `ctx.permission.assert` (and `external_directory` for external paths) before backend calls; denial, out-of-workspace rejection, and abort must never trigger fallback. Keep dual scope + `realpath` validation in `src/filter.js` and reparse-point skipping in `native/src/windows.rs`.
+- **Timeouts, fallback, and filtering**: keep `timeoutMs` and `fallback` (`builtin` delegates only via captured original `execute` with `AsyncLocalStorage` re-entrancy guard). Everything results are a superset requiring local exact matching in `src/filter.js`; `native` results are still re-validated for scope, type, and `realpath`.
 
 ## Pull Request Process
 
-1. Fork this repository and create a feature branch from `main` (or the default branch), e.g. `fix/xxx` or `feat/xxx`.
-2. Make sure `npm test` passes after your changes; if you touched registration logic, backend interaction, or filtering logic and the environment allows it, also run `npm run test:isolated` and include a summary of the results.
-3. In the PR description, please explain:
-   - What the change is and why;
-   - How you verified it (which tests you ran and their results; note the reason if you did not run the isolated test);
-   - Whether it touches any of the "Non-Negotiable Rules" above (it should not).
-4. **Documentation sync**: when changing user-visible behavior, configuration options, or the directory layout, update `README.md` as applicable; if the change touches the Agent quick-install prompt or default configuration, also sync `AGENT-SETUP.md`. When Chinese and English README / CONTRIBUTION docs cover the affected content, sync the counterpart language versions as well. Pure internal refactoring does not require doc changes, but please say so in the PR.
-5. One PR does one thing; do not bundle unrelated formatting or renaming.
-6. The PR description and commit messages must likewise contain **no** tokens, passwords, or other sensitive information.
-
-## Code of Conduct
-
-Be kind and stay factual. Safety-related hardening (such as escape prevention and permission checks) always takes priority over feature convenience.
+1. Branch from `main`, keep each PR focused, and avoid unrelated edits.
+2. Run relevant checks (`npm test`, `npm run test:native` for Rust/bridge changes, and `test:isolated` / benchmarks where applicable).
+3. Report exact commands, actual outcomes, and any skipped or unrun checks with reasons — never claim unverified results.
+4. Sync counterpart docs (`README*.md`, `CONTRIBUTION*.md`, `AGENT-SETUP.md`) when behavior, layout, scripts, or CI scope changes.
+5. Exclude tokens, passwords, and personal paths from PRs, commits, and logs.

@@ -2,86 +2,84 @@
 
 [English](./CONTRIBUTION.md) | **简体中文**
 
-感谢你对 `opencode-everything-glob` 的兴趣。本项目是一个 OpenCode V2 薄插件：用 **Everything**（HTTP Server 或 `es.exe`）替代内置 `glob` 工具，**完全不触碰原生 `grep`**。欢迎提 Issue 和 PR。
+仅支持 Windows 的 OpenCode V2 插件（`package.json` 声明 `"os": ["win32"]`）：用 Everything（`ipc` / `http` / `es`）或本地 Rust 遍历（`native`）替代内置 `glob`，不触碰原生 `grep`。
 
 ## 提交 Issue
 
-请尽量一次性提供以下信息，缺少关键信息的 Issue 可能无法复现：
-
 | 项 | 说明 |
 |---|---|
-| 现象 | 期望行为 vs 实际行为，完整错误信息/日志片段 |
-| OpenCode 版本 | 例如 `serve.mjs --version` 的输出（如 `2.6.6`），以及 OpenChamber / OpenCode 桌面端版本 |
-| Everything 版本与安装形态 | Everything 1.4 / 1.5a、是否以 `-svc` 服务运行、是否安装了 HTTP Server 插件、`es.exe` 是否在 PATH |
-| backend 配置 | `backend`（`auto` / `http` / `es`）、`httpUrl` 或 `esPath`、`fallback`、`maxResults`、`timeoutMs` 等（见 `src/config.js` 的 `DEFAULTS`） |
-| 复现步骤 | 最小化的操作步骤、触发的 pattern、工作目录结构（脱敏后） |
+| 现象 | 期望 vs 实际行为，脱敏后的完整错误/日志片段 |
+| 运行环境 | Windows 版本、Node.js 版本、OpenCode/OpenChamber 版本（`serve.mjs --version`） |
+| Rust 与二进制 | Rust/Cargo 版本、MSVC/GNU 工具链、`native/target/release/everything-glob.exe` 是否存在 |
+| Everything | 版本（1.4/1.5）、GUI 还是纯 `-svc`、实例名、HTTP 插件 / `es.exe` 状态 |
+| 配置与复现 | 相关 `options`（见 `src/config.js`）、最小 pattern、脱敏目录结构 |
 
-**安全提醒：请勿在 Issue / PR / 日志中粘贴 token、password、API key 等敏感信息。** 如需贴日志，请先脱敏（插件自身的隔离测试日志会对密码做 `[REDACTED]` 处理，请效仿）。
+请勿在 Issue、PR 或日志中粘贴 token、password、API key 或个人路径。
 
-## 本地准备
+## 本地准备与构建
 
-1. Fork 并 clone 本仓库。
-2. Node.js **>= 22.18.0**（见 `package.json` 的 `engines.node`）。
-3. **无运行时第三方依赖**：以 `package.json` 为准——本项目不声明 `dependencies`，全部使用 Node `node:` 内置模块，无需 `npm install` 即可运行（也不建议引入运行时依赖，见下文「代码风格」）。
-4. 运行测试：
+- **环境要求**：Windows、Node.js **>= 22.18.0**、零 npm 运行时/开发依赖（仅用 `node:` 内置模块，无需 `npm install`）。
+- **Rust 工具链**（可选，构建/测试 `native` 与 `ipc` 需要）：Rust stable **>= 1.85**（edition 2021，`native/Cargo.toml`）、Cargo 与 Windows 链接器（MSVC 或 GNU）。依赖：`serde`、`serde_json` 与仅 Windows 的 `windows-sys`。
+- **构建**：`npm run build:native` 调用 `node scripts/cargo.mjs build`，在 `native/` 下执行 `cargo build --release --locked --target-dir target`（若 `cargo` 报 `ENOENT`，回退尝试 `<CARGO_HOME>/bin/cargo.exe` 或 `~/.cargo/bin/cargo.exe`）。
+  - 产物为 `native/target/release/everything-glob.exe`（`native` 与 `ipc` 共用），已加入 `.gitignore`。
+  - 修改 `native/Cargo.toml` 依赖时需同步更新 `native/Cargo.lock`（构建使用 `--locked`）。
+  - `src/backends/native.js` 固定使用该默认路径，不开放二进制路径配置。
 
-   ```powershell
-   npm test              # node --test test/*.test.js（单元/集成测试，见 test/ 目录）
-   npm run test:isolated # node scripts/test-isolated-server.mjs
-   ```
+## 格式与静态检查
 
-   注意 `test:isolated` 并非纯离线测试：`scripts/test-isolated-server.mjs` 硬编码了本机 OpenChamber 内置 OpenCode Server 的路径（`serve.mjs` / `OpenCode.exe`），且需要 Windows 环境。在其他机器上运行前请先阅读该脚本确认路径，或仅以 `npm test` 为准。隔离测试使用 mock Everything（HTTP 与 `es` 均为本地模拟），但会真实启动隔离的 OpenCode Server 实例并验证插件注册、grep 未被触碰、工作区外路径被拒等。
+仓库在 `package.json`、`.github/workflows/native.yml` 中未配置 JS/Rust lint 或格式化步骤，也无 `rustfmt.toml` / `clippy.toml`。改动 Rust 代码时，如已安装对应组件可手动执行：
 
-## 仓库结构与 `src/` 模块职责
+```powershell
+cargo fmt --manifest-path native/Cargo.toml -- --check
+cargo clippy --manifest-path native/Cargo.toml --locked --all-targets
+```
 
-根目录 `index.js` 为 OpenCode V2 默认导出（`{ id, setup }`，并 re-export 若干 API）。`src/` 下按职责拆分：
+## 关键模块
 
-| 文件 | 职责 |
+| 路径 | 职责 |
 |---|---|
-| `src/index.js` | 插件入口 `setup()`：合并配置、通过 `ctx.tool.transform` 的 `editor.update("glob", ...)` 原地替换 `execute`，捕获内置 glob 作为 `builtin` fallback 引用，注册自测 RPC，返回清理函数；`createPlugin()` 工厂 |
-| `src/config.js` | 配置归一化：优先级 options > 环境变量（`OPENCODE_EVERYTHING_GLOB_*`）> 默认值（`DEFAULTS`）；非法值回退默认并记入 `warnings`，不抛错 |
-| `src/glob.js` | 零依赖 glob 匹配器：`*`、`**`、`?`、`{a,b}`（含嵌套）、`[abc]` / `[!abc]`；默认 `dot: false`；限制展开数与模式长度，避免 ReDoS |
-| `src/query.js` | 构造 Everything 搜索表达式（粗筛超集，字符实体转义）与后端抓取数量计算；精确匹配由本地 glob 正则二次过滤 |
-| `src/backends/http.js` | Everything HTTP Server 后端：构造搜索 URL（`search`/`count`/`json`/`path_column=1` 等）并发起请求；拒绝带凭据的 URL |
-| `src/backends/es.js` | `es.exe` 后端：严格数组传参、不经 shell；强制 UTF-8 输出、`-txt` 全文路径列等，避免 es.ini 污染 |
-| `src/executor.js` | glob 执行核心：输入校验、`ctx.permission.assert` 权限断言、后端选择与回退（`builtin` / `fast-walk` / `error`）、`AsyncLocalStorage` 防重入、超时与缓存 |
-| `src/filter.js` | 候选路径统一过滤：工作区与指定 `path` 双重范围约束、realpath 防符号链接/junction 逃逸、排除目录、gitignore、磁盘存在性校验、输出格式化 |
-| `src/ignore.js` | `.gitignore` 基础规则解析（非完整 gitignore 语义，见文件头注释） |
-| `src/walk.js` | 本地回退遍历（`fallback: "fast-walk"`）：目录遍历 + 排除目录判定 |
-| `src/util.js` | 路径工具：`isPathInsideOrEqual`、安全 `realpath`、deadline 创建、错误摘要 |
-| `src/selftest.js` | 服务端自检：从真实工具注册表取出已注册的 glob 并直接调用（不经模型推理） |
+| `index.js`, `src/index.js` | OpenCode V2 入口（`{ id, setup }`）；经 `editor.update("glob", ...)` 原地替换（退回 `editor.add`），捕获原 `execute`，返回清理函数 |
+| `src/config.js` | `DEFAULTS` 与 `normalizeOptions()`（`options` > `OPENCODE_EVERYTHING_GLOB_*` > 默认值）；非法值回退并记录警告 |
+| `src/executor.js` | 参数与边界校验、`ctx.permission.assert`、后端选择（`auto` / `ipc` / `http` / `es` / `native`）、`ipc` 分页及带 `AsyncLocalStorage` 防重入的 `fallback` |
+| `src/filter.js`, `src/ignore.js`, `src/walk.js` | 双重范围与 `realpath` 防逃逸过滤、输出格式化、根目录基础 `.gitignore` 与 `fast-walk` BFS 回退 |
+| `src/glob.js`, `src/query.js`, `src/util.js`, `src/selftest.js` | glob 编译、Everything 查询构造（`ipc` 可收窄固定前缀）、路径/超时工具及可选自测 RPC |
+| `src/backends/{http,es,native}.js`, `src/native-queue.js` | HTTP、`es.exe` 与 Rust 行协议后端；`native`/`ipc` 共享跨工作区并发闸门 |
+| `native/src/{main,windows,matcher,ipc}.rs` | stdin/stdout NDJSON 辅助程序，分发本地 Win32 遍历（`windows.rs`、`matcher.rs`）与 Everything `WM_COPYDATA` IPC（`ipc.rs`） |
+| `scripts/` | `cargo.mjs`（Cargo 包装）、`bench-native.mjs`、`bench-ipc.mjs`、`test-isolated-server.mjs` |
+| `test/` | 离线/模拟 JS 测试、`native-bridge.test.js`（mock 预加载）与 `native.test.js`（含无条件与二进制门控用例） |
 
-测试位于 `test/`（如 `glob.test.js`、`http-backend.test.js`、`es-backend.test.js`、`query-config.test.js`、`walk-ignore.test.js`、`plugin.test.js`）。
+`src/executor.js` 中 `auto` 按**归一化后的值**判断（`esPath !== "es.exe"`、`esArgsPrefix.length > 0`、`esInstance`、`httpUrl !== "http://127.0.0.1:8080"`）：显式传入 `esPath: "es.exe"` **不会**禁用 `ipc`，而显式传入默认 `httpUrl: "http://127.0.0.1:8080"` 会被补上末尾 `/` 导致跳过 `ipc`。
 
-## 代码风格
+## 测试与基准
 
-- **纯 ESM**（`package.json` 中 `"type": "module"`），只使用 Node 内置 `node:*` 模块。
-- **不引入运行时第三方依赖**；以 `package.json`（无 `dependencies` 字段）为准。如认为确有必要新增依赖，请在 PR 中单独说明理由，默认会被拒绝。
-- 注释语言与现有代码一致：注释使用中文，标识符使用英文；JSDoc 风格参考现有文件。
-- 保持与内置工具行为对齐的语义（输入/输出 schema、输出文本格式），不要顺手改动无关行为。
+| 命令 | 需二进制 | 需 Everything | 范围与条件 |
+|---|---|---|---|
+| `npm test` | 否 | 否 | 执行 `test/*.test.js`。`test/native-bridge.test.js` 通过 `NODE_OPTIONS` mock 离线运行；`test/native.test.js` 有 3 个无条件用例，缺少二进制时 **跳过 8 个**（均无需真实 Everything） |
+| `npm run test:native` | 是（先构建） | 否 | 先构建 release 二进制，再运行 `cargo test --locked`（`main.rs`、`matcher.rs`、`ipc.rs`）和 `test/native*.test.js`（不跑其他 JS 测试） |
+| `npm run test:isolated` | 可选 | 否（`--live-ipc`：是） | 默认跑 4 个模拟/回退场景；有二进制加 `rust-native`，传 `--live-ipc` 才加 `rust-ipc`（需默认 Everything GUI 运行并索引临时工作区）。脚本硬编码本机 OpenChamber OpenCode Server 路径，他机运行前需自行检查调整；日志密码脱敏为 `[REDACTED]` |
+| `npm run bench:native [dirs]` | 是（不构建） | 否 | 在临时目录（`dirs * 100` 空文件，默认 `dirs=100`）对比 Rust `native` 与 JS `searchFastWalk`，校验结果集一致后清理 |
+| `npm run bench:ipc [esPath]` | 是（不构建） | 是（默认 GUI） | 对已有 `native/src`（`*.rs`）对比 Rust `ipc` 与 `es.exe`（避免新建文件索引延迟），与 `fs.readdirSync` 核对结果 |
 
-## 不可逾越的底线
+运行任一基准脚本前需先执行 `npm run build:native`。
 
-以下约束是本插件存在的意义，PR 违反任一条都不会被合并：
+## CI 范围
 
-1. **只覆盖 `glob`，不动 `grep`**：不注册、不覆盖、不包装 `grep`。
-2. **保留原生权限校验**：每次调用先执行与原生一致的 `ctx.permission.assert(...)`；**权限拒绝、工作区外 `path` 拒绝等绝不触发回退**，任何回退路径都不得绕过权限。
-3. **工作区路径限制 + 符号链接逃逸防护**：默认仅允许搜索工作区内；候选路径须同时位于解析后的 `path` 目录与工作区内，并经 `realpath` 二次校验。仅当显式开启 `allowExternalPaths` 时才放开外部路径。
-4. **超时与 fallback 兜底必须保留**：`timeoutMs` 超时与 `fallback`（`builtin` / `fast-walk` / `error`）机制不得被移除或削弱；`fallback: "builtin"` 只能通过替换前捕获的原内置 execute 引用委托，不得通过工具名递归调用。
-5. Everything 返回的候选只作**超集**，必须经过本地精确 glob 过滤后才返回。
+`.github/workflows/native.yml`（`Native search`）在 `push` 和 `pull_request` 上使用 `windows-latest`、Node `22.x`、`rustup default stable`，依次执行 `npm run test:native`（会先构建二进制，门控用例随之执行）与 `npm test`。
+
+CI **不覆盖** `test:isolated`（含 `--live-ipc`）、真实 Everything 集成测试、基准测试、格式与静态检查、非 Windows 平台及预编译产物发布。
+
+## 代码风格与安全约束
+
+- 纯 ESM（仅 `node:*`，无 npm 依赖）；Rust 依赖保持精简，`native/src/matcher.rs` 保持纯 `std`。
+- 注释用中文、标识符用英文，行为与内置 `glob` schema 及输出格式保持一致。
+- **只覆盖 `glob`，不动 `grep`**：不注册、不覆盖、不包装 `grep`。
+- **权限与边界**：进入后端前先执行 `ctx.permission.assert`（工作区外额外断言 `external_directory`）；权限拒绝、越界与取消绝不触发回退。保留 `src/filter.js` 双重范围与 `realpath` 校验及 `native/src/windows.rs` 跳过重解析点行为。
+- **超时、回退与过滤**：保留 `timeoutMs` 与 `fallback`（`builtin` 仅委托替换前捕获的原 `execute` 并带 `AsyncLocalStorage` 防重入）。Everything 结果仅作超集，须经 `src/filter.js` 精确匹配；`native` 结果仍须复核范围、类型与 `realpath`。
 
 ## PR 流程
 
-1. Fork 本仓库，从 `main`（或默认分支）创建特性分支，例如 `fix/xxx`、`feat/xxx`。
-2. 修改后确保 `npm test` 通过；涉及注册逻辑、后端交互或过滤逻辑时，如环境允许，再运行 `npm run test:isolated` 并附上结果摘要。
-3. PR 描述中请说明：
-   - 改动内容与动机；
-   - 验证方式（跑了哪些测试、结果如何；未运行的隔离测试请注明原因）；
-   - 是否触及上述「不可逾越的底线」（应为否）。
-4. **文档同步**：改动用户可见行为、配置项或目录结构时，按适用同步更新 `README.md`；若改动涉及 Agent 快捷安装 prompt 或默认配置，同步更新 `AGENT-SETUP.md`。中英文 README / CONTRIBUTION 涉及相同内容时，同步更新对应语言版本。纯内部重构不强制改文档，但请在 PR 中说明。
-5. 一个 PR 只做一件事；不夹带无关格式化或重命名。
-6. PR 描述与提交信息中同样**不要包含** token、password 等敏感信息。
-
-## 行为准则
-
-保持友善、就事论事。安全相关的强化（如逃逸防护、权限校验）永远优先于功能便利性。
+1. 从 `main` 建分支，保持单个 PR 职责单一，不夹带无关改动。
+2. 按改动范围执行验证（`npm test`；涉及 Rust/桥接时加 `npm run test:native`；环境允许时加隔离测试/基准）。
+3. 说明实际执行的命令、结果及跳过/未跑项与原因，勿声称未验证结果。
+4. 行为、结构、脚本或 CI 范围变动时同步更新对应双语文档（`README*.md`、`CONTRIBUTION*.md`、`AGENT-SETUP.md`）。
+5. PR、提交信息与日志中勿包含 token、password 或个人路径。

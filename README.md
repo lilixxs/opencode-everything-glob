@@ -2,63 +2,61 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-An OpenCode plugin that replaces the built-in `glob` implementation with an Everything index backend or a local Rust traversal backend — with the native `grep` fully preserved.
+An OpenCode V2 plugin (`0.1.0`) that replaces the built-in `glob` tool implementation with an Everything index backend (`ipc`, `http`, or `es`) or a local Rust traversal backend (`native`), while leaving the native `grep` tool untouched.
 
-- The plugin runtime is pure ESM JavaScript with **zero npm runtime dependencies** (only Node built-in `node:` modules). The optional `native` and `ipc` backends are two modes of the same Rust binary built from source; it has **no npm dependencies** either.
-- Node.js **>= 22.18**.
-- Platform support: **Windows only.**
-  - **Everything backends** (`ipc` / `http` / `es`) require Everything, which is a Windows application. `ipc` and `native` additionally require the Rust binary built from source (Windows only, see below).
-  - If no backend is available or the native binary is missing, the plugin falls back automatically per the `fallback` option (default `builtin`), so `glob` keeps working.
+- Pure ESM JavaScript (`"type": "module"`) with **zero npm runtime dependencies** (Node built-in `node:` modules only).
+- Node.js **`>= 22.18.0`**.
+- **Windows only** (`"os": ["win32"]` in `package.json`).
+- The `ipc` and `native` backends share a single Rust binary (`native/target/release/everything-glob.exe`) built from source on the target machine; it is **not** shipped prebuilt and has no npm dependencies.
+- When a backend fails or is unavailable, `glob` falls back according to `fallback` (default `"builtin"`).
 
 ## What it does / does not do
 
 **What it does**
 
-- Replaces only the `execute` of the `glob` tool: it is overridden in place via `editor.update("glob", ...)` from `ctx.tool.transform`; the built-in `input`/`output` schemas, `description`, and `codemode: false` are preserved.
-- Every call first runs `ctx.permission.assert({ action: "glob", resources: [pattern], ... })`, consistent with native `glob` semantics; a `path` outside the workspace additionally asserts `action: "external_directory"`.
-- Permission denials, out-of-workspace paths, and invalid arguments throw directly — **fallback is never triggered and permissions are never bypassed**.
-- Four search backends: `ipc` (direct Everything IPC via `WM_COPYDATA`, through the Rust binary), `http` (Everything HTTP Server), `es` (`es.exe`) and `native` (local streaming Rust traversal). On failure, the plugin falls back according to the `fallback` option (default `builtin`: delegates to the original built-in implementation captured before replacement; no recursion).
+- Replaces only `glob`'s `execute` via `ctx.tool.transform` → `editor.update("glob", ...)`, preserving the built-in `input`/`output` schemas, `description`, and setting `codemode: false`. Falls back to `editor.add` only if `editor.update` is unavailable or `glob` does not exist yet.
+- Runs input validation, workspace boundary checks, and `ctx.permission.assert` **before** entering the backend/fallback block. Permission denials, disallowed external paths, invalid arguments, and invalid glob syntax throw directly — **never triggering fallback and never bypassing permissions**.
+- Supports four concrete backends (`ipc`, `native`, `http`, `es`) plus `auto`, and three fallback strategies (`builtin`, `fast-walk`, `error`).
 
 **What it does not do**
 
-- **It does not touch `grep`**: `grep` is not registered, overridden, or modified.
-- It does not modify the native `glob` schema; the parameters and return shape the model sees are identical to the native ones.
-- It does not read or store any credentials; the HTTP backend does not support or configure username/password.
-- It does not modify any Everything settings. The `native` and `ipc` backends are served by one small Rust helper managed per loaded plugin module: one request per line on stdin, up to one idle worker kept for at most 1.5 s after the last query (stdin closed → it exits), no background service, no cached files or results, no index (the `ipc` mode reads the running Everything's index, it does not maintain one). The plugin downloads nothing at runtime. Building the binary from source fetches Rust crates via Cargo at build time only (`serde`, `serde_json`, plus `windows-sys`); the glob matcher itself is implemented with the Rust standard library.
-- The `native` backend never follows symbolic links, junctions or reparse points, and skips non-UTF-8 file names; such entries are counted in `metadata.skipped` (links are skipped silently).
-- The `native` backend emits paths in filesystem order (unsorted). If you need sorted output you must sort it yourself downstream.
+- **Does not touch `grep`**: it is never registered, overridden, or wrapped.
+- Does not change the native `glob` parameter/output schema seen by the model.
+- Does not read, store, or transmit credentials (the HTTP backend does not support authentication).
+- Does not modify Everything settings, install background services, write disk indexes, or cache search results.
+- Does not download binaries at runtime; Rust crates (`serde`, `serde_json`, and `windows-sys` on Windows) are fetched by Cargo at build time only.
+- Does not follow symbolic links, junctions, or reparse points during `native` or `fast-walk` traversal.
+- Does not guarantee sorted output order in `native` mode (top-level subtrees may be enumerated concurrently).
 
-## Prerequisites
+## Prerequisites & building from source
 
-The plugin loads without any backend installed; pick one of the two routes (or configure one and let `auto` decide), or install neither and rely on the fallback. Both routes require Windows.
+The plugin loads even without Everything or a Rust binary (relying on `fallback`). To enable a backend:
 
-### Route A — Everything index (Windows)
+### Rust binary (required for `ipc` and `native`)
 
-1. **Windows**, with [Everything](https://www.voidtools.com/) installed and running (1.4 or 1.5).
-2. Pick how the plugin talks to Everything (or configure several and let `auto` choose):
-   - **IPC via the Rust binary (`ipc` backend)**: run `npm run build:native` first (see Route B step 2). The plugin queries the running Everything instance directly via `WM_COPYDATA` (Everything SDK v1) — no `es.exe`, no HTTP Server, and no changes to Everything's settings. The Everything main application must be running (a service-only `-svc` instance does not create the window the plugin talks to). `esInstance` optionally selects a named instance.
-   - **`es.exe` (recommended if you don't want to build anything)**: download the ES command-line tool from the official voidtools site and place it in a local directory, e.g. `C:\tools\es\es.exe`. Make sure the Everything GUI client is running (`es.exe` communicates with the client over IPC).
-   - **Everything HTTP Server**: built-in HTTP Server plugin in Everything 1.4; on 1.5 you need to install the official HTTP Server plugin separately and enable it under Tools → Options → HTTP Server. Bind to `127.0.0.1` only.
-3. If none is available: the plugin loads without errors and `glob` automatically falls back to the native implementation (default `builtin`).
-
-### Route B — native Rust backend (Windows)
-
-No Everything installation is required. The backend is built from source on the machine that runs it:
-
-1. **Windows**, with **Rust stable >= 1.85**, **Cargo**, and a linker:
-   - Visual Studio Build Tools (MSVC) with "Desktop development with C++"; the GNU toolchain (`stable-x86_64-pc-windows-gnu`) also works
-2. Build:
+1. Windows (`win32`), Node.js `>= 22.18.0`.
+2. **Rust stable `>= 1.85`**, **Cargo**, and a Windows linker (Visual Studio Build Tools with C++ desktop development for MSVC, or the GNU toolchain).
+3. Build from source in the repository root:
 
    ```bash
    npm run build:native
    ```
 
-   This runs `cargo build --release --locked --manifest-path native/Cargo.toml` and produces `native\target\release\everything-glob.exe`. The same binary serves both the `native` backend (local traversal) and the `ipc` backend (Everything IPC).
+   This runs `node scripts/cargo.mjs build`, which executes `cargo build --release --locked --target-dir target` in `native/` and produces `native/target/release/everything-glob.exe`. If `cargo` is not on `PATH` (`ENOENT`), `scripts/cargo.mjs` falls back to `%CARGO_HOME%\bin\cargo.exe` (or `~/.cargo/bin/cargo.exe`).
 
-3. Rust compile-time dependencies are `serde` and `serde_json`, plus `windows-sys` (direct Win32 directory enumeration and IPC); the glob matcher is implemented with the Rust standard library. The npm package has **no runtime dependencies**; the native binary is **not shipped prebuilt** and `native/target/` is git-ignored — every clone builds its own binary. The binary path is fixed relative to the package (`src/backends/native.js`) and is intentionally not configurable, so a config file cannot point the plugin at an arbitrary executable.
-4. Optional: `npm run test:native` — builds the binary first (`npm run build:native`), then runs `cargo test --locked --manifest-path native/Cargo.toml` and `node --test test/native*.test.js`.
+4. Build facts:
+   - `native/Cargo.toml` uses Rust `edition = "2021"`, `rust-version = "1.85"`, `publish = false`, and compile-time dependencies `serde`, `serde_json`, and (on Windows) `windows-sys` (`0.59`). The glob matcher (`native/src/matcher.rs`) uses only `std`.
+   - `native/target/` is git-ignored and no prebuilt binary is shipped; every clone builds locally.
+   - The executable path is fixed relative to `src/backends/native.js` (`../../native/target/release/everything-glob.exe`) and is not configurable.
+   - Both `ipc` and `native` share one line-protocol helper per loaded plugin module: one JSON request per line on stdin, stdout emits `/`-separated relative path JSON strings followed by `{"truncated":bool,"skipped":N}`. At most **1 idle worker** is kept for **1.5 s** (unref'd timer; stdin closes on expiry so the worker exits on EOF). Across workspaces in the same loaded plugin module, at most **4 concurrent queries** run against the binary and up to **64** more wait in a queue (wait time counts toward `timeoutMs`).
 
-`opencode-everything-glob` itself still manages no long-running service. The binary speaks a line protocol serving both backends: one JSON request per line on stdin, and the response ends with a trailer line `{"truncated":bool,"skipped":N}` marking the end of that response. The plugin keeps **at most one idle worker process per loaded plugin module** and reuses it for the next query — including queries from the `ipc` backend; if no query arrives within **1.5 seconds**, the worker's stdin is closed and it exits on its own. All other spawns are one-shot and exit after their request. On timeout or cancellation the child is killed. File and result data are never cached, and the plugin keeps no index and no background tray process or open port.
+### Everything index (required for `ipc`, `es`, and `http`)
+
+Install and run [Everything](https://www.voidtools.com/) (1.4 or 1.5) on Windows, then pick a transport:
+
+- **`ipc` (no `es.exe`, no HTTP Server)**: build the Rust binary above and keep the **Everything main application** running (a service-only `-svc` instance does not create the `EVERYTHING_TASKBAR_NOTIFICATION` window that `WM_COPYDATA` targets). Use `esInstance` for a named instance.
+- **`es` (no Rust build needed)**: download `es.exe` from voidtools, place it locally (e.g. `C:\path\to\es\es.exe`) or on `PATH`, and keep the Everything GUI client running.
+- **`http` (no Rust build needed)**: enable Everything HTTP Server (built into 1.4; separate official plugin on 1.5) under Tools → Options → HTTP Server. Bind to `127.0.0.1` only. This plugin sends no credentials.
 
 ## Installation & configuration
 
@@ -66,18 +64,17 @@ No Everything installation is required. The backend is built from source on the 
 git clone https://github.com/lilixxs/opencode-everything-glob.git
 ```
 
-Add this plugin to the `plugins` array in your OpenCode config file (e.g. `opencode.json`). Referencing an **absolute path** will not trigger an npm install:
+Add the plugin to `plugins` in your OpenCode config file (e.g. `opencode.json`). Using an absolute path avoids triggering an npm install. Replace `C:\\path\\to\\opencode-everything-glob` with your local clone path (escape backslashes as `\\` in JSON).
 
-Everything route (Windows):
+### `ipc` (explicit Everything IPC, recommended after building Rust)
 
 ```json
 {
   "plugins": [
     {
-      "package": "C:\\tools\\opencode-everything-glob",
+      "package": "C:\\path\\to\\opencode-everything-glob",
       "options": {
-        "backend": "es",
-        "esPath": "C:\\tools\\es\\es.exe",
+        "backend": "ipc",
         "esInstance": "",
         "fallback": "builtin",
         "maxResults": 100,
@@ -88,9 +85,7 @@ Everything route (Windows):
 }
 ```
 
-- The example above explicitly sets `"backend": "es"` (recommended when `es.exe` is available); the default in `src/config.js` is `"auto"`. `esInstance: ""` means the default instance is used.
-
-Native route (after `npm run build:native`, Windows):
+### `auto` (default when `options` is omitted)
 
 ```json
 {
@@ -98,14 +93,19 @@ Native route (after `npm run build:native`, Windows):
     {
       "package": "C:\\path\\to\\opencode-everything-glob",
       "options": {
-        "backend": "native"
+        "backend": "auto",
+        "fallback": "builtin",
+        "maxResults": 100,
+        "timeoutMs": 5000
       }
     }
   ]
 }
 ```
 
-Everything IPC route (after `npm run build:native`, with Everything running):
+Do not explicitly set `httpUrl`, `esPath`, `esInstance`, or `esArgsPrefix` if you want `auto` to try `ipc` first (see [Backend behavior & `auto` conditions](#backend-behavior--auto-conditions)).
+
+### `native` (local Rust traversal, no Everything required)
 
 ```json
 {
@@ -113,127 +113,201 @@ Everything IPC route (after `npm run build:native`, with Everything running):
     {
       "package": "C:\\path\\to\\opencode-everything-glob",
       "options": {
-        "backend": "ipc",
-        "esInstance": ""
+        "backend": "native",
+        "fallback": "builtin",
+        "maxResults": 100,
+        "timeoutMs": 5000
       }
     }
   ]
 }
 ```
 
-Or simply build the binary and keep the default `"auto"`: with no Everything index option explicitly configured (`httpUrl` / `esPath` / `esInstance` / `esArgsPrefix`) and the binary present, `auto` tries `ipc` first, then `http`, then `es`. If any of those options is explicitly configured, or the binary is missing, `auto` tries only `http` then `es`.
+### `es` (`es.exe`, no Rust build required)
 
-- `package` may also be the absolute path of the entry file, e.g. `"C:\\tools\\opencode-everything-glob\\index.js"`.
-- You can also just write the package directory as a string, `"C:\\tools\\opencode-everything-glob"`, in which case all-defaults are used.
-- Restart/reload OpenCode after changing the configuration for it to take effect.
+```json
+{
+  "plugins": [
+    {
+      "package": "C:\\path\\to\\opencode-everything-glob",
+      "options": {
+        "backend": "es",
+        "esPath": "C:\\path\\to\\es\\es.exe",
+        "esInstance": "",
+        "fallback": "builtin",
+        "maxResults": 100,
+        "timeoutMs": 5000
+      }
+    }
+  ]
+}
+```
 
-## Configuration options (`options`)
+### `http` (Everything HTTP Server, no Rust build required)
 
-Defaults are authoritative in `src/config.js`; precedence: `options` > environment variables > defaults. Invalid values fall back to the default and print a warning to stderr; no error is thrown.
+```json
+{
+  "plugins": [
+    {
+      "package": "C:\\path\\to\\opencode-everything-glob",
+      "options": {
+        "backend": "http",
+        "httpUrl": "http://127.0.0.1:8080",
+        "fallback": "builtin",
+        "maxResults": 100,
+        "timeoutMs": 5000
+      }
+    }
+  ]
+}
+```
+
+- `package` may also point directly to `index.js`, or be written as a plain directory string to use all defaults.
+- Restart or reload OpenCode after editing the configuration.
+
+## Configuration reference (`options`)
+
+Defaults come from `DEFAULTS` in `src/config.js`. Precedence: `options` > environment variables > defaults. Invalid values fall back to defaults and emit warnings to stderr without throwing.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `backend` | `"auto" \| "http" \| "es" \| "ipc" \| "native"` | `"auto"` | `http` uses only the HTTP backend; `es` uses only `es.exe`; `ipc` uses only the Everything IPC backend (direct `WM_COPYDATA` via the Rust binary; requires `npm run build:native` and a running Everything); `native` uses only the local Rust traversal (requires the same binary; never touches Everything); `auto`: if an Everything index is explicitly configured (non-default `httpUrl` / `esPath` / `esInstance` / `esArgsPrefix`), tries HTTP then ES (no IPC attempt); otherwise, when the Windows binary exists, tries `ipc` first, then HTTP, then ES; otherwise only HTTP then ES; a successful backend is cached (see `probeCacheMs`); all attempts share one `timeoutMs` budget; falls back per `fallback` on failure |
-| `httpUrl` | `string` | `"http://127.0.0.1:8080"` | Everything HTTP Server address; only `http:`/`https:` are allowed, no embedded username/password. The default port 8080 is a placeholder — it must match the actual listening port |
-| `esPath` | `string` | `"es.exe"` | Path to `es.exe`; an absolute path such as `C:\tools\es\es.exe` is recommended |
-| `esInstance` | `string` | `""` | Everything instance name; when non-empty, `-instance <name>` is passed to `es.exe`, and the `ipc` backend targets the named instance's window (`EVERYTHING_TASKBAR_NOTIFICATION_(<name>)`) instead of the default one. Setting it also counts as explicitly configuring Everything for `auto` (see `backend`) |
-| `fallback` | `"builtin" \| "fast-walk" \| "error"` | `"builtin"` | Fallback strategy when the selected backend fails: `builtin` delegates to the original built-in glob; `fast-walk` uses a built-in iterative BFS traversal; `error` throws directly |
-| `maxResults` | int (1–100000) | `100` | Default return limit, and also the hard cap on a single response (`input.limit` is clamped to this value) |
-| `timeoutMs` | int (50–120000) | `5000` | Total timeout budget for the backend phase (ms); under `auto`, the IPC/HTTP/ES attempts combined must not exceed this budget; also the deadline for the `native`/`ipc` subprocess, including time spent waiting in its queue |
-| `maxOutputBytes` | int (1024–67108864) | `4194304` (4 MiB) | Max bytes of `es` mode stdout; the child process is killed and fallback kicks in once exceeded. Also caps the `native` and `ipc` subprocess stdout |
-| `probeCacheMs` | int (0–600000) | `30000` | Milliseconds to cache the working backend in `auto` mode (applies to `ipc` / `http` / `es`; the explicit `native` backend is never cached); invalidated immediately on failure; `0` disables caching |
-| `allowExternalPaths` | `boolean` | `false` | Whether `path` may point outside the workspace (still requires passing the `external_directory` permission assertion, and results are limited to within that `path`) |
-| `excludeDirs` | `string[]` | `["node_modules", ".git", "dist", "build"]` | Directory names to exclude; a directory explicitly named in the pattern is exempt (e.g. `dist/**/*.js`). Pass `[]` to disable. Applies to native, Everything and `fast-walk` (not to the `builtin` fallback) |
-| `respectGitignore` | `boolean` | `false` | Whether to apply the basic rules from the `.gitignore` at the search root (nested `.gitignore`, `.git/info/exclude`, and global gitignore are not supported). Applies to native, Everything and `fast-walk` |
-| `caseSensitive` | `boolean` | `false` | Whether local exact matching is case-sensitive |
-| `maxDepth` | int (1–1024) | `64` | Maximum traversal depth for `fast-walk` and `native` |
-| `debug` | `boolean` | `false` | Log more detailed fallback logs to stderr (never prints credentials) |
-| `esArgsPrefix` | `string[]` | `[]` | For tests/wrappers only: inserts a prefix before `es.exe` arguments (e.g. with `esPath: "node.exe"` to run a mock); end users should not set this |
-| `selfTest` | `object` | not enabled | For testing only: a temporary self-test RPC is registered and a self-test JSON is written only after explicitly configured; no RPC is exposed in normal use. Fields: `outFile` (required, output path), `pattern` (default `"**/*.ts"`), `fixtureRel` (default `""`) |
+| `backend` | `"auto" \| "ipc" \| "native" \| "http" \| "es"` | `"auto"` | Search backend mode. See [Backend behavior & `auto` conditions](#backend-behavior--auto-conditions) |
+| `httpUrl` | `string` | `"http://127.0.0.1:8080"` | Everything HTTP Server URL; `http:`/`https:` only, no embedded username/password. Normalized via `new URL(...).toString()` |
+| `esPath` | `string` | `"es.exe"` | Path to `es.exe` (absolute path recommended if not on `PATH`) |
+| `esInstance` | `string` | `""` | Everything named instance. Empty targets the default instance. Non-empty passes `-instance <name>` to `es.exe` and targets window class `EVERYTHING_TASKBAR_NOTIFICATION_(<name>)` for `ipc` |
+| `fallback` | `"builtin" \| "fast-walk" \| "error"` | `"builtin"` | Strategy on backend failure: delegate to original built-in `glob`, run iterative BFS `fast-walk`, or throw |
+| `maxResults` | int (`1`–`100000`) | `100` | Default result limit and hard cap on `input.limit` |
+| `timeoutMs` | int (`50`–`120000`) | `5000` | Total timeout budget (ms) for the backend stage; shared across attempts in `auto` and includes queue wait time for `ipc`/`native` |
+| `maxOutputBytes` | int (`1024`–`67108864`) | `4194304` (4 MiB) | Max stdout bytes for `es`, `native`, and `ipc` subprocesses; also caps retained IPC output bytes in JS |
+| `probeCacheMs` | int (`0`–`600000`) | `30000` | Duration (ms) to cache the winning backend in `auto` mode (`ipc` / `http` / `es`). Invalidated immediately on failure; `0` disables caching. Not used for explicit `native` |
+| `allowExternalPaths` | `boolean` | `false` | Allow `path` outside the workspace (still requires `external_directory` permission assertion and confines results to `path`) |
+| `excludeDirs` | `string[]` | `["node_modules", ".git", "dist", "build"]` | Excluded directory names; directories explicitly named as literal segments in the pattern are exempt (e.g. `dist/**/*.js`). Pass `[]` to disable. Applies to `native`, `ipc`, `http`, `es`, and `fast-walk` (not `builtin`) |
+| `respectGitignore` | `boolean` | `false` | Apply basic rules from `<searchRoot>/.gitignore` (regular file `<= 256 KiB` only). Nested `.gitignore`, `.git/info/exclude`, and global gitignore are not supported |
+| `caseSensitive` | `boolean` | `false` on `win32` (`true` elsewhere) | Case sensitivity for local glob matching (`compileGlob` / Rust `Matcher`) |
+| `maxDepth` | int (`1`–`1024`) | `64` | Maximum traversal depth for `native` and `fast-walk` |
+| `debug` | `boolean` | `false` | Log every fallback reason to stderr (otherwise deduplicated by `backend\|fallback\|reason` prefix). Never prints credentials |
+| `esArgsPrefix` | `string[]` | `[]` | Testing/wrapper only: prepended to `es.exe` arguments (e.g. running a Node mock via `esPath`). Do not set in normal use |
+| `selfTest` | `object` | disabled | Testing only: enables startup self-test report and temporary RPC `/api/rpc/opencode-everything-glob/selftest`. Fields: `outFile` (required), `pattern` (default `"**/*.ts"`), `fixtureRel` (default `""`) |
 
 ### Environment variables (`options` takes precedence)
 
 | Environment variable | Maps to |
 |---|---|
-| `OPENCODE_EVERYTHING_GLOB_BACKEND` | `backend` (accepts `auto` / `http` / `es` / `ipc` / `native`) |
+| `OPENCODE_EVERYTHING_GLOB_BACKEND` | `backend` (`auto` / `ipc` / `native` / `http` / `es`) |
 | `OPENCODE_EVERYTHING_GLOB_HTTP_URL` | `httpUrl` |
 | `OPENCODE_EVERYTHING_GLOB_ES_PATH` | `esPath` |
 | `OPENCODE_EVERYTHING_GLOB_ES_INSTANCE` | `esInstance` |
 | `OPENCODE_EVERYTHING_GLOB_FALLBACK` | `fallback` |
 | `OPENCODE_EVERYTHING_GLOB_MAX_RESULTS` | `maxResults` |
 | `OPENCODE_EVERYTHING_GLOB_TIMEOUT_MS` | `timeoutMs` |
-| `OPENCODE_EVERYTHING_GLOB_DEBUG` (set to `"1"`) | `debug` |
+| `OPENCODE_EVERYTHING_GLOB_DEBUG` (when `"1"`) | `debug` |
 
-### Tool call parameters (identical to native `glob`)
+### Tool call parameters (unchanged from native `glob`)
 
 | Parameter | Type | Description |
 |---|---|---|
-| `pattern` | `string` (required) | Glob pattern, e.g. `**/*.ts`, `src/**/*.{ts,tsx}` |
-| `path` | `string` (optional) | Search directory, default `"."` (workspace root). By default it may not resolve outside the workspace |
-| `hidden` | `boolean` (optional) | Whether to include dot-prefixed hidden files/directories, default `false` |
-| `limit` | `number` (optional) | Max results for this call, defaults to `maxResults` and is capped by it |
+| `pattern` | `string` (required) | Glob pattern (e.g. `**/*.ts`, `src/**/*.{ts,tsx}`) |
+| `path` | `string` (optional) | Search directory (default `"."`, workspace root) |
+| `hidden` | `boolean` (optional) | Include dot-prefixed files/directories (default `false`) |
+| `limit` | `number` (optional) | Max results for this call; floored and clamped to `maxResults` (`0` returns empty with `metadata.backend = "none"`) |
 
-## Backend selection & FAQ
+## Backend behavior & `auto` conditions
 
-**Verifying which backend served a call**: inspect the tool result's `metadata.backend` — one of `"ipc"`, `"http"`, `"es"`, `"native"`, `"builtin"`, `"fast-walk"` (or `"none"` when `limit` is `0`). `metadata.truncated` indicates the `limit` was reached (or the backend reported more candidates available). `metadata.skipped` (entries skipped during traversal, e.g. unreadable directories, non-UTF-8 names) is reported only by the `native` backend.
+Check `metadata.backend` on the tool result: `"ipc"`, `"native"`, `"http"`, `"es"`, `"builtin"`, `"fast-walk"`, or `"none"` (when `limit === 0`). `metadata.truncated` indicates whether `limit` was reached or the backend reported more candidates. `metadata.skipped` is emitted only by `native`.
 
-**`auto` (default)**: if an Everything option is explicitly configured (non-default `httpUrl` / `esPath` / `esInstance` / `esArgsPrefix`), `auto` stays on the classic Everything path: it tries HTTP first, then `es.exe` (no IPC attempt), caches the working backend for `probeCacheMs` milliseconds, and the attempts together do not exceed `timeoutMs`. Otherwise — nothing Everything-related configured and `native/target/release/everything-glob.exe` exists (Windows) — `auto` tries `ipc` first, then HTTP, then `es`. If the binary is missing, it tries only HTTP then `es`. A successful attempt is cached for `probeCacheMs` (immediately invalidated on failure; set `0` to disable); the cached backend is tried first next time. If Everything fails over, the plugin falls back per `fallback`. (The explicit `native` backend never goes through this cache and never touches Everything.)
+| Mode | Requires Rust binary | Requires Everything | Probe order / behavior | Fallback on failure |
+|---|---|---|---|---|
+| `ipc` | Yes | Yes (main app window, not `-svc` only) | Direct `WM_COPYDATA` (Everything SDK v1 Unicode) with pagination | Yes (per `fallback`) |
+| `native` | Yes | No | Local Win32 streaming traversal (`GetFileInformationByHandleEx`), live filesystem | Yes (per `fallback`) |
+| `http` | No | Yes (HTTP Server plugin) | Single `GET /?json=1&path_column=1...` request (no credentials, 32 MiB cap) | Yes (per `fallback`) |
+| `es` | No | Yes (GUI client) | Single `es.exe` spawn (`shell: false`, `-argv -cp 65001 -txt ...`) | Yes (per `fallback`) |
+| `auto` | For `ipc` only | Yes | **Never tries `native`.** See condition below | Yes (per `fallback`) |
 
-**`ipc` (explicit)**: set `"backend": "ipc"`. The plugin sends its Everything query straight to the running Everything instance via `WM_COPYDATA` (Everything SDK v1) from inside the Rust binary — no `es.exe`, no HTTP Server, and no changes to Everything's own settings. Requirements: Windows, Everything running (the main application whose `EVERYTHING_TASKBAR_NOTIFICATION` window receives the query — a service-only `-svc` install is not enough), and the binary built via `npm run build:native`. `esInstance` (optional) selects a named instance via `EVERYTHING_TASKBAR_NOTIFICATION_(<name>)`; empty means the default instance. The results are Everything index results — an index-based superset, with the same latency caveat as HTTP/ES — and the candidates are re-checked locally (exact glob match, scope, `realpath` re-validation) like every other backend. The `ipc` backend shares the Rust process, the 4-concurrent / 64-queued execution gate, the 1.5 s idle-worker reuse and the `maxOutputBytes` cap with the `native` backend. It does **not** glob-match in Rust; matching happens in JS. If the binary is missing, Everything is not running, or the query fails, the backend fails and `fallback` applies (the binary is never downloaded at runtime).
+### `auto` selection rule
 
-**`native` (explicit)**: always local traversal, never touches Everything. On failure (binary missing/corrupt, timeout, protocol error), the `fallback` strategy applies. Native results reflect the live filesystem at call time, unlike index-based backends.
+From `src/executor.js`:
 
-**Only `es.exe` available**: set `"backend": "es"`. Make sure the Everything GUI is running, otherwise `es.exe` will report an IPC error (exit codes 7/8), and the plugin will then apply `fallback` handling.
+1. `configured` is `true` if any of these hold: `esPath !== "es.exe"`, `esArgsPrefix.length > 0`, non-empty `esInstance`, or `httpUrl !== "http://127.0.0.1:8080"`.
+2. If `!configured && nativeAvailable()`, `auto` tries `["ipc", "http", "es"]`.
+3. Otherwise, `auto` tries `["http", "es"]` (no `ipc` attempt).
+4. If a cached backend from `probeCacheMs` is still valid and present in the candidate list, it is tried first. Success updates the cache; failure clears it immediately. All attempts share one `timeoutMs` budget (each attempt receives at least `50 ms` up to the remaining budget).
 
-**Only HTTP available**: set `"backend": "http"` and the correct `httpUrl`. This plugin never sends credentials: an Everything HTTP Server with authentication enabled will reject requests with 401/403. Do **not** remove or weaken authentication on the server just to make this plugin work. Bind the server to `127.0.0.1`, restrict access (firewall / loopback-only), disable file serving if you don't need it, and prefer the `es.exe`, `ipc` or `native` backends if you need authenticated access.
+> **Note on `httpUrl` in `auto` mode**: `src/config.js` normalizes any explicitly supplied `httpUrl` via `new URL(String(raw.httpUrl)).toString()`, which turns `"http://127.0.0.1:8080"` into `"http://127.0.0.1:8080/"`. Explicitly setting `"httpUrl"` — even to the default address — therefore makes `cfg.httpUrl !== "http://127.0.0.1:8080"` and causes `auto` to skip `ipc`. Omit `httpUrl` (or set `"backend": "ipc"`) to use IPC.
 
-**`esInstance` is empty by default**: most machines have a single default Everything instance, and `es.exe` without `-instance` connects to the default one (`ipc` likewise targets the default instance). You only need to set it when multiple named Everything instances coexist on the same machine (e.g. the official build plus an Everything service bundled with third-party software), and the instance name must exactly match the instance name in the Everything configuration — a wrong name means it won't connect. Setting `esInstance` also makes `auto` treat Everything as explicitly configured (so it tries HTTP → ES, not IPC first). When in doubt, leave it empty.
+### Pagination (`ipc` vs `http`/`es`)
 
-**Index latency**: Everything is an index-based search, so newly written files that have not yet been indexed will not appear in HTTP/ES/IPC results; recently deleted files are filtered out by a local `fs.statSync` existence check. Setting `fallback: "builtin"` does **not** give you fresh results on demand — the fallback only engages when the selected backend *fails*; it is not a freshness switch. For up-to-date results use `"backend": "native"` (real-time local traversal, no index), or accept the index latency of Everything.
+- **`ipc` (paginated)**: computes `fetchCount = Math.min(Math.max(limit * 4, 100), 20_000)` (`computeBackendFetchCount`). Requests pages starting at `offset = 0` and `size = Math.min(fetchCount, 1024)`, doubling `size` up to `1024` per page. Note that the Rust binary accepts IPC page limits up to `20000`, while JS requests at most `1024` per page.
+  - Only matched entries (`entries`, `seen`) and the current page are retained in memory; `retainedBytes` (`Buffer.byteLength(path) + 1` per entry) throws if it exceeds `maxOutputBytes`.
+  - When `pattern` has no `{`, `}`, or `\`, `buildEverythingQuery(..., true)` narrows the Everything scope path using safe leading literal directory segments.
+  - Advances `offset += page.items.length + page.skipped` (so entries skipped by Rust for being outside `root` or having non-normal components do not stall pagination). Stops when `limit` matches are collected or the Everything reply indicates no more items (`!page.truncated`). Throws if `consumed === 0` or `consumed > size`.
+  - `ipc` does **not** run glob matching in Rust and does **not** return `metadata.skipped`; exact glob matching, `excludeDirs`, `respectGitignore`, `statSync`, and `realpath` validation all happen in JS (`src/filter.js`).
+- **`http` and `es` (single request)**: request `fetchCount = computeBackendFetchCount(limit)` items with `offset = 0` once, with no pagination loop.
+  - `http` caps response bodies at 32 MiB and rejects HTTP 401/403 (no credentials sent) and redirects (`redirect: "error"`).
+  - `es` treats exit code `0` as success and `9` (no results) as empty; exit codes `7`/`8` indicate Everything IPC is unavailable or returned an invalid reply.
 
-**Native traversal details**: output order is not guaranteed — on Windows (when `limit > 1`) up to **4 worker threads** enumerate the top-level subtrees concurrently (bounded channel, order not deterministic); otherwise entries stream in filesystem order. Symbolic links, junctions and other reparse points are never followed (skipped silently, not counted); names that are not valid UTF-8, contain `\`, or carry a drive-letter prefix are skipped and counted in `skipped`. The traversal stops at `maxDepth`, `limit`, `timeoutMs`, or `maxOutputBytes` (whichever hits first) and reports `truncated` when `limit` was hit; `excludeDirs`, `respectGitignore` and `hidden` are honored; `timeoutMs` expiry or cancellation kills the subprocess. Each query re-walks the filesystem — nothing is cached. Each loaded plugin module runs at most **4 queries against the binary concurrently** (shared by the `native` and `ipc` backends); up to 64 additional calls may wait in a queue, and the time spent waiting counts toward the caller's `timeoutMs` (a full queue or an exceeded timeout rejects the call, which then follows `fallback`). Every native result still passes the host-side `realpath` re-validation and scope checks in `src/filter.js` — the native backend never widens what is allowed.
+### `native` traversal & `fallback` details
 
-**Permissions and workspace restrictions**: with `allowExternalPaths: false` (the default), a `path` that resolves outside the workspace errors out directly, and every candidate returned by any backend must lie within the resolved `path` and the workspace, verified a second time via `realpath` (to prevent junction/symlink escape). Even when set to `true`, the `external_directory` permission assertion must still pass. A permission denial never triggers a fallback.
+- **`native`**: enumerates via Win32 `GetFileInformationByHandleEx` (`FileFullDirectoryInfo`) with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`. Reparse points (symlinks/junctions) are skipped silently (not counted in `skipped`). Invalid UTF-16 names, malformed directory entries, and unreadable directories are counted in `skipped` (exposed as `metadata.skipped`). When `limit > 1`, up to 4 scoped worker threads enumerate top-level subtrees over a bounded channel (capacity 8), so order is non-deterministic. Matching, `excludeDirs`, and root `.gitignore` run in Rust; JS still re-validates `realpath`, containment, `statSync`, and deduplication.
+- **Fallback**:
+  - `"builtin"` (default): calls the original built-in `execute` reference captured before replacement, guarded by `AsyncLocalStorage` and a `SELF_EXECUTE` symbol so it never recurses. If the original function is unavailable or re-entrant, degrades to `fast-walk`.
+  - `"fast-walk"`: iterative BFS (`src/walk.js`, batches of 32 `fs.readdir`, sorted entries, no symlink descent), timeout `Math.max(timeoutMs, 1000)`, `collectLimit = Math.min(Math.max(limit * 8, limit + 50), 5000)`.
+  - `"error"`: throws directly with the backend failure reason.
 
-**Scope of `excludeDirs`**: applies to this plugin's filtering paths (native, Everything backends and the `fast-walk` fallback), and **does not affect the `builtin` fallback** (the native glob behavior). A directory explicitly named in the pattern is exempt from exclusion — for example, `dist/**/*.js` will not be excluded by `dist`.
+## Permissions & workspace boundaries
 
-**Why the default fallback is `builtin`**: to guarantee behavior identical to native `glob` when no backend is usable. The fallback delegates to the original built-in execute captured before replacement (not invoked by name), with `AsyncLocalStorage` re-entrancy protection, so it never recurses.
+In `src/executor.js`, the following checks execute **outside** the backend/fallback `try/catch`:
+
+1. `pattern` (non-empty string), `limit` (finite non-negative number, clamped to `maxResults`), and `path` validation (`file://` converted via `fileURLToPath`; other multi-char URI schemes and drive-relative paths like `C:foo` are rejected; resolved path must exist and be a directory).
+2. With `allowExternalPaths: false` (default), a `path` whose `realpath` resolves outside `workspaceReal` throws immediately.
+3. When `ctx.permission.assert` is available and `toolCtx.sessionID` is a non-empty string, asserts `action: "glob"` with `resources: [pattern]`. If `path` is outside the workspace (when `allowExternalPaths: true`), additionally asserts `action: "external_directory"` with `resources: [searchRoot]`. Any denial throws immediately.
+4. Invalid glob patterns (`GlobPatternError`) throw directly.
+5. Every candidate returned by any backend must pass `src/filter.js`: inside `searchRoot` (not `searchRoot` itself), inside `workspaceDir` (unless `allowExternalPaths: true`), `fs.statSync` existence check, and `safeRealpath` containment check against both `searchReal` and (by default) `workspaceReal` to block symlink/junction escapes.
+
+`excludeDirs` and `respectGitignore` apply to `native`, `ipc`, `http`, `es`, and `fast-walk` — **not** to the `builtin` fallback.
 
 ## Known limitations
 
-- The plugin is Windows-only. The Everything backends (`ipc` / `http` / `es`) require Everything (which hosts the index) on the Windows machine; the `native` and `ipc` backends require the Rust binary built from source on that same machine. No Linux or macOS support is provided.
-- The `ipc` backend requires the Everything main application to be running (the `EVERYTHING_TASKBAR_NOTIFICATION` window must exist); a service-only (`-svc`) installation is not enough. If Everything is not running or the named instance does not exist, the `ipc` backend fails and `fallback` applies.
-- `respectGitignore` only supports the common rules of the `.gitignore` at the search root; nested `.gitignore`, `.git/info/exclude`, and global gitignore are not supported.
-- Everything's full-disk index may return a large number of candidates; the plugin applies a local second-pass filter. With a very large search root and a very strict pattern, a conservative truncation notice may appear (`truncated: true`).
-- HTTP response bodies are capped at 32 MiB; `es.exe` output is capped by `maxOutputBytes`, as are the `native` and `ipc` subprocess stdout streams.
+- **Windows only**: no Linux or macOS support (`"os": ["win32"]`).
+- **Everything index latency**: `ipc`, `http`, and `es` query Everything's index, so brand-new unindexed files may be absent; recently deleted files are filtered out locally by `fs.statSync`. `fallback: "builtin"` triggers only on backend failure, not staleness. Use `"backend": "native"` for live filesystem results.
+- **Everything IPC window requirement**: `ipc` needs the Everything main application window (`EVERYTHING_TASKBAR_NOTIFICATION`); a service-only (`-svc`) install without the client window cannot serve `ipc` queries.
+- **Root-only `.gitignore`**: `respectGitignore` supports only basic rules from `<searchRoot>/.gitignore` (`<= 256 KiB`). Nested `.gitignore`, `.git/info/exclude`, and global gitignore are unsupported.
+- **Large candidate sets**: `http` and `es` do a single oversampled query (`fetchCount` up to `20000`) and may return conservative truncation (`metadata.truncated: true`) when strict filters eliminate many candidates. `http` bodies are capped at 32 MiB; `es`/`native`/`ipc` stdout is capped at `maxOutputBytes` (and IPC retained results in JS are also capped at `maxOutputBytes`).
+- **Native request limits**: `native/src/main.rs` requires request JSON line `< 4 MiB`, `limit` `1..=100000`, `maxDepth` `1..=1024`, `patterns` `1..=256`, `rules` `<= 4096` (each rule `<= 256` expanded patterns, total rule bytes `<= 256 KiB`). Individual stdout lines from the helper are capped at `65536` chars.
+- **Native order & reparse points**: `native` output is unsorted and skips reparse points silently.
 
 ## How it works (briefly)
 
-1. Validate `pattern` / `path` / `limit`, resolve the search root, and perform the workspace boundary check.
-2. Run `ctx.permission.assert({ action: "glob", resources: [pattern], ... })`; additionally assert `external_directory` for paths outside the workspace. Permission failures throw directly.
-3. Backend selection (`src/executor.js`): `ipc`/`native` run the Rust binary with a line protocol (stdin JSON request line → stdout NDJSON + trailer; at most one idle worker kept per loaded plugin module for ≤1.5 s, at most 4 concurrent queries plus a bounded wait queue; `ipc` additionally relays the query to Everything via `WM_COPYDATA`); Everything backends return candidate paths (a superset).
-4. Local second-pass filter: scope restriction, `realpath` symlink-escape protection, exact glob matching (native results already matched in Rust, so that step is skipped; Everything — `ipc`/`http`/`es` — and `fast-walk` candidates are re-checked locally), `excludeDirs`, optional gitignore, and on-disk existence checks.
-5. The backend phase is bounded by `timeoutMs`; on failure, fall back according to `fallback` (`builtin` delegates to the original built-in implementation, `fast-walk` iterates, `error` throws directly). The fallback never recurses and never bypasses permissions.
+1. Validate `pattern`, `path`, and `limit`; resolve `searchRoot`/`searchReal` and enforce workspace boundaries.
+2. Assert `action: "glob"` (plus `external_directory` for external paths). Failures throw directly.
+3. Dispatch to `native`, or `runEverythingStage` (`ipc` / `http` / `es` / `auto` with `probeCacheMs` and shared `timeoutMs` budget). `ipc` and `native` share the 4-concurrent / 64-queue gate and 1.5 s idle Rust worker.
+4. Filter and format candidates in `src/filter.js` (scope, `realpath` check, `statSync`, deduplication; plus exact glob matching, `excludeDirs`, and `respectGitignore` for non-`native` backends).
+5. On backend failure (unless caller aborted), execute `fallback` (`builtin`, `fast-walk`, or `error`).
 
-## Testing
+## Commands & testing
+
+All scripts are defined in `package.json`:
 
 ```bash
-npm test                  # node --test test/*.test.js (unit tests)
-npm run test:isolated     # integration tests that start a real OpenCode Server in an isolated environment
-npm run build:native      # cargo build --release --locked (requires Rust stable >= 1.85 + Windows linker: MSVC or GNU)
-npm run test:native       # rebuilds native, then cargo test --locked and node --test test/native*.test.js
-npm run bench:native      # benchmark only: does NOT build; run npm run build:native first
-                          # creates a temporary 10000-file directory, compares JS fast-walk with the
-                          # Rust backend over 9 warm rounds (cold start counted separately), reports
-                          # the median and max, and verifies both match sets agree
+npm test                            # node --test test/*.test.js (unit tests; Rust not required)
+npm run build:native                # node scripts/cargo.mjs build (cargo build --release --locked)
+npm run test:native                 # build:native + cargo test --locked + node --test test/native*.test.js
+npm run bench:native                # benchmark only (build first): compares Rust native vs JS fast-walk
+                                    #   optional arg: [dirs] (default 100 dirs x 100 files = 10,000 files, max 1000)
+npm run bench:ipc                   # benchmark only (build first, Everything + es.exe required):
+                                    #   compares Rust ipc vs es.exe over native/src (*.rs), 10 rounds each
+                                    #   optional arg: [esPath] (default "es.exe")
+npm run test:isolated               # isolated real OpenCode Server tests (mock HTTP/es + native if built)
+npm run test:isolated -- --live-ipc # same isolated suite plus live rust-ipc scenario (backend: "auto",
+                                    #   fallback: "error", expects metadata.backend === "ipc" and count === 2)
 ```
 
-`npm test` does not require Rust. `npm run test:native` rebuilds the binary first (so it fails fast if the toolchain is missing); `npm run bench:native` does **not** build — it requires the binary to already exist.
+- `npm run bench:native` and `npm run bench:ipc` do **not** compile the Rust binary; run `npm run build:native` first. Both verify that compared backends produce the exact same sorted match set and print `firstMs`, `medianMs`, and `maxMs`.
+- `npm run test:isolated` is not portable out of the box: `scripts/test-isolated-server.mjs` hardcodes local Windows paths to an OpenCode Server runtime (`serve.mjs` / `OpenCode.exe`). Review and adjust those paths before running it on another machine. Passing `--live-ipc` additionally requires a built Rust binary and a live running Everything main application.
 
 ## Related docs
 
-- [AGENT-SETUP.md](./AGENT-SETUP.md) (in Chinese) — prompts and a troubleshooting cheat sheet for having another agent install/verify this plugin (Windows + Everything route)
-- [CONTRIBUTION.md](./CONTRIBUTION.md) — contribution guide: environment setup, repository layout, non-negotiable ground rules, PR process
+- [AGENT-SETUP.md](./AGENT-SETUP.md) (Chinese) — agent setup guide, copy-paste prompt, and troubleshooting for Windows (`ipc`, `native`, `es`, `http`)
+- [CONTRIBUTION.md](./CONTRIBUTION.md) | [CONTRIBUTION.zh-CN.md](./CONTRIBUTION.zh-CN.md) — contribution guide, ground rules, and PR process
 
 ## License
 

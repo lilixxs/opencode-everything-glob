@@ -2,53 +2,79 @@
 
 [English](./README.md) | **简体中文**
 
-一个 OpenCode 插件：用 Everything 文件名索引替代内置 `glob` 的实现，毫秒级找文件，完全保留原生 `grep`。
+一个 OpenCode V2 插件（`0.1.0`）：用 Everything 索引后端（`ipc`、`http`、`es`）或本地 Rust 遍历后端（`native`）替代内置 `glob` 的实现，完全保留原生 `grep`。
 
-- 纯 ESM JavaScript，**零运行时第三方依赖**，只使用 Node `node:` 内置模块。
-- Node.js **>= 22.18**。
-- 仅支持 **Windows**（Everything 本身是 Windows 工具）。
-- Everything 不可用时，默认自动回退到原生内置 `glob`（`fallback: "builtin"`），功能不中断。
+- 纯 ESM JavaScript（`"type": "module"`），**零 npm 运行时依赖**（仅使用 Node 内置 `node:` 模块）。
+- Node.js **`>= 22.18.0`**。
+- **仅支持 Windows**（`package.json` 中 `"os": ["win32"]`）。
+- `ipc` 与 `native` 两个后端共用同一个由本机从源码构建的 Rust 可执行文件（`native/target/release/everything-glob.exe`）；仓库**不附带**预编译二进制，且无 npm 依赖。
+- 后端失败或不可用时，按 `fallback` 配置回退（默认 `"builtin"`）。
 
 ## 做什么 / 不做什么
 
 **做什么**
 
-- 仅替换 `glob` 工具的 `execute`：通过 `ctx.tool.transform` 的 `editor.update("glob", ...)` 原地覆盖；保留内置的 `input`/`output` schema、`description`、`codemode: false`。
-- 每次调用先执行 `ctx.permission.assert({ action: "glob", resources: [pattern], ... })`，与原生 `glob` 语义一致；工作区外 `path` 额外断言 `action: "external_directory"`。
-- 权限拒绝、工作区外路径、非法参数一律直接抛错，**绝不触发回退、绝不绕过权限**。
-- Everything 后端不可用/超时/失败时，按 `fallback` 策略回退（默认 `builtin`：委托替换前捕获的原内置实现，不递归）。
+- 仅替换 `glob` 工具的 `execute`：通过 `ctx.tool.transform` 的 `editor.update("glob", ...)` 原地覆盖，保留内置 `input`/`output` schema、`description`，并设置 `codemode: false`。仅当宿主不支持 `editor.update` 或 `glob` 尚未注册时退回 `editor.add`。
+- 在进入后端/回退 `try/catch` **之前**执行参数校验、工作区边界检查与 `ctx.permission.assert`。权限拒绝、工作区外路径、非法参数、非法 glob 语法一律直接抛错——**绝不触发回退、绝不绕过权限**。
+- 提供四个具体后端（`ipc`、`native`、`http`、`es`）加 `auto` 模式，以及三种回退策略（`builtin`、`fast-walk`、`error`）。
 
 **不做什么**
 
-- **不碰 `grep`**：不注册、不覆盖、不修改 `grep`。
-- 不修改原生 `glob` 的 schema；模型侧看到的参数与返回结构与原生一致。
-- 不读取、不存储任何凭据；HTTP 后端不支持也不配置账号密码。
-- 不修改 Everything 的任何设置，不联网下载安装任何组件。
+- **不碰 `grep`**：不注册、不覆盖、不包装 `grep`。
+- 不修改模型侧看到的原生 `glob` 参数与输出 schema。
+- 不读取、不存储、不发送任何凭据（HTTP 后端不支持认证）。
+- 不修改 Everything 设置，不注册后台服务，不写磁盘索引，不缓存搜索结果。
+- 运行时不下载任何二进制；Rust crate（`serde`、`serde_json`，以及 Windows 下的 `windows-sys`）仅在源码构建时由 Cargo 拉取。
+- `native` 与 `fast-walk` 遍历时不跟随符号链接、联接点（junction）或重解析点。
+- `native` 模式不保证输出排序（顶层子树可能并发枚举）。
 
-## 准备工作
+## 准备工作与从源码构建
 
-1. **Windows** 系统，已安装并运行 [Everything](https://www.voidtools.com/)（1.4 或 1.5 均可）。
-2. 二选一（或都配，配合 `auto` 自动选择）：
-   - **`es.exe`（推荐）**：从 voidtools 官方下载 ES 命令行工具，放到本地目录，例如 `C:\tools\es\es.exe`。需确保 Everything 的 GUI 客户端在运行（`es.exe` 通过 IPC 与客户端通信）。
-   - **Everything HTTP Server**：Everything 1.4 内置 HTTP Server 插件；1.5 需单独安装官方 HTTP Server 插件并在 Tools → Options → HTTP Server 中启用，建议仅绑定 `127.0.0.1`。
-3. 若两者都未启用：插件加载不报错，`glob` 自动回退到原生实现（默认 `builtin`）。
+插件即使在没有 Everything、也没有构建 Rust 二进制的情况下也能加载（依赖 `fallback`）。如需启用后端：
 
-## 安装与启用
+### Rust 二进制（`ipc` 与 `native` 必需）
+
+1. Windows（`win32`），Node.js `>= 22.18.0`。
+2. **Rust stable `>= 1.85`**、**Cargo** 以及 Windows 链接器（Visual Studio Build Tools「使用 C++ 的桌面开发」MSVC，或 GNU 工具链）。
+3. 在仓库根目录从源码构建：
+
+   ```bash
+   npm run build:native
+   ```
+
+   该命令执行 `node scripts/cargo.mjs build`，即在 `native/` 下运行 `cargo build --release --locked --target-dir target`，生成 `native/target/release/everything-glob.exe`。若 `cargo` 不在 `PATH`（返回 `ENOENT`），`scripts/cargo.mjs` 会回退查找 `%CARGO_HOME%\bin\cargo.exe`（或 `~/.cargo/bin/cargo.exe`）。
+
+4. 构建说明：
+   - `native/Cargo.toml` 使用 Rust `edition = "2021"`、`rust-version = "1.85"`、`publish = false`；编译期依赖为 `serde`、`serde_json` 与（Windows 下的）`windows-sys`（`0.59`）。glob 匹配器（`native/src/matcher.rs`）仅使用 `std`。
+   - `native/target/` 已被 `.gitignore` 忽略，不分发预编译产物，每次克隆需自行构建。
+   - 可执行文件路径在 `src/backends/native.js` 中按相对路径固定定位（`../../native/target/release/everything-glob.exe`），不支持配置修改。
+   - `ipc` 与 `native` 共用同一行协议辅助进程（每个已加载插件模块管理）：stdin 每行一个 JSON 请求，stdout 逐行输出以 `/` 分隔的相对路径 JSON 字符串，末尾输出 `{"truncated":bool,"skipped":N}`。最多保留 **1 个空闲进程**，空闲 **1.5 秒**后关闭 stdin（timer 已 `unref()`），进程读到 EOF 自行退出。同一已加载插件模块内所有工作区共享 **4 并发 / 64 等待队列**（排队时间计入 `timeoutMs`）。
+
+### Everything 索引（`ipc`、`es`、`http` 必需）
+
+在 Windows 上安装并运行 [Everything](https://www.voidtools.com/)（1.4 或 1.5），再选择通信方式：
+
+- **`ipc`（无需 `es.exe`、无需 HTTP Server）**：先完成上面的 Rust 构建，并确保 **Everything 主程序正在运行**（仅运行 `-svc` 服务不会创建 `WM_COPYDATA` 所需的 `EVERYTHING_TASKBAR_NOTIFICATION` 窗口）。命名实例通过 `esInstance` 指定。
+- **`es`（无需构建 Rust）**：从 voidtools 官方下载 `es.exe`，放置到本地目录（如 `C:\path\to\es\es.exe`）或加入 `PATH`，并保持 Everything GUI 客户端运行。
+- **`http`（无需构建 Rust）**：启用 Everything HTTP Server（1.4 内置；1.5 需单独安装官方 HTTP Server 插件），在 Tools → Options → HTTP Server 中开启。建议仅绑定 `127.0.0.1`；本插件不发送任何凭据。
+
+## 安装与配置
 
 ```bash
 git clone https://github.com/lilixxs/opencode-everything-glob.git
 ```
 
-在 OpenCode 配置文件（如 `opencode.json`）的 `plugins` 数组中加入本插件。**绝对路径**引用不会触发 npm 安装：
+在 OpenCode 配置文件（如 `opencode.json`）的 `plugins` 数组中加入本插件。引用绝对路径不会触发 npm 安装。请将 `C:\\path\\to\\opencode-everything-glob` 替换为本机实际路径（JSON 中 Windows 反斜杠需写为 `\\`）。
+
+### `ipc`（显式 Everything IPC，构建 Rust 后推荐）
 
 ```json
 {
   "plugins": [
     {
-      "package": "C:\\tools\\opencode-everything-glob",
+      "package": "C:\\path\\to\\opencode-everything-glob",
       "options": {
-        "backend": "es",
-        "esPath": "C:\\tools\\es\\es.exe",
+        "backend": "ipc",
         "esInstance": "",
         "fallback": "builtin",
         "maxResults": 100,
@@ -59,40 +85,115 @@ git clone https://github.com/lilixxs/opencode-everything-glob.git
 }
 ```
 
-- 上例显式指定 `"backend": "es"`（推荐：有 `es.exe` 时直连 Everything 索引）；`src/config.js` 的默认值是 `"auto"`（先 HTTP 后 ES 并缓存）。`esInstance: ""` 表示使用默认实例。
-- `package` 也可以直接写入口文件绝对路径，如 `"C:\\tools\\opencode-everything-glob\\index.js"`。
-- 也可以只写包目录字符串 `"C:\\tools\\opencode-everything-glob"`，此时全部使用默认配置。
-- 修改配置后需重启/重载 OpenCode 生效。
+### `auto`（省略 `options` 时的默认模式）
 
-## 配置项（`options`）
+```json
+{
+  "plugins": [
+    {
+      "package": "C:\\path\\to\\opencode-everything-glob",
+      "options": {
+        "backend": "auto",
+        "fallback": "builtin",
+        "maxResults": 100,
+        "timeoutMs": 5000
+      }
+    }
+  ]
+}
+```
 
-默认值以 `src/config.js` 为准；优先级：`options` > 环境变量 > 默认值。非法值回退默认并在 stderr 输出 warning，不抛错。
+若希望 `auto` 优先尝试 `ipc`，请不要显式填写 `httpUrl`、`esPath`、`esInstance` 或 `esArgsPrefix`（详见[后端行为与 `auto` 条件](#后端行为与-auto-条件)）。
+
+### `native`（本地 Rust 遍历，无需 Everything）
+
+```json
+{
+  "plugins": [
+    {
+      "package": "C:\\path\\to\\opencode-everything-glob",
+      "options": {
+        "backend": "native",
+        "fallback": "builtin",
+        "maxResults": 100,
+        "timeoutMs": 5000
+      }
+    }
+  ]
+}
+```
+
+### `es`（`es.exe`，无需构建 Rust）
+
+```json
+{
+  "plugins": [
+    {
+      "package": "C:\\path\\to\\opencode-everything-glob",
+      "options": {
+        "backend": "es",
+        "esPath": "C:\\path\\to\\es\\es.exe",
+        "esInstance": "",
+        "fallback": "builtin",
+        "maxResults": 100,
+        "timeoutMs": 5000
+      }
+    }
+  ]
+}
+```
+
+### `http`（Everything HTTP Server，无需构建 Rust）
+
+```json
+{
+  "plugins": [
+    {
+      "package": "C:\\path\\to\\opencode-everything-glob",
+      "options": {
+        "backend": "http",
+        "httpUrl": "http://127.0.0.1:8080",
+        "fallback": "builtin",
+        "maxResults": 100,
+        "timeoutMs": 5000
+      }
+    }
+  ]
+}
+```
+
+- `package` 也可直接填写 `index.js` 入口文件绝对路径，或只写包目录字符串以使用全部默认值。
+- 修改配置后需重启或重载 OpenCode 生效。
+
+## 配置参考（`options`）
+
+默认值以 `src/config.js` 的 `DEFAULTS` 为准。优先级：`options` > 环境变量 > 默认值。非法值回退默认值并向 stderr 打印 warning，不抛错。
 
 | 选项 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `backend` | `"auto" \| "http" \| "es"` | `"auto"` | `http` 仅用 HTTP 后端；`es` 仅用 `es.exe`；`auto` 依次尝试 HTTP、ES，并缓存可用后端 |
-| `httpUrl` | `string` | `"http://127.0.0.1:8080"` | Everything HTTP Server 地址；仅允许 `http:`/`https:`，不允许内嵌用户名密码。默认 8080 只是占位，需与实际监听端口一致 |
-| `esPath` | `string` | `"es.exe"` | `es.exe` 路径；推荐绝对路径如 `C:\tools\es\es.exe` |
-| `esInstance` | `string` | `""` | Everything 实例名；非空时向 `es.exe` 传 `-instance <name>` |
-| `fallback` | `"builtin" \| "fast-walk" \| "error"` | `"builtin"` | Everything 失败后的回退策略：`builtin` 委托原内置 glob；`fast-walk` 用内置迭代 BFS 遍历；`error` 直接抛错 |
-| `maxResults` | int（1–100000） | `100` | 默认返回上限，也是单次返回的硬上限（`input.limit` 会被截断到该值） |
-| `timeoutMs` | int（50–120000） | `5000` | Everything 阶段总超时预算（毫秒）；`auto` 下 HTTP+ES 合计不超过该预算 |
-| `maxOutputBytes` | int（1024–67108864） | `4194304`（4 MiB） | `es` 模式 stdout 最大字节数，超出即终止子进程并回退 |
-| `probeCacheMs` | int（0–600000） | `30000` | `auto` 模式缓存健康后端的毫秒数；失败后立即失效；`0` 关闭缓存 |
+| `backend` | `"auto" \| "ipc" \| "native" \| "http" \| "es"` | `"auto"` | 搜索后端模式，详见[后端行为与 `auto` 条件](#后端行为与-auto-条件) |
+| `httpUrl` | `string` | `"http://127.0.0.1:8080"` | Everything HTTP Server 地址；仅允许 `http:`/`https:`，禁止内嵌用户名/密码。内部会经 `new URL(...).toString()` 归一化 |
+| `esPath` | `string` | `"es.exe"` | `es.exe` 路径（不在 `PATH` 中时建议填绝对路径） |
+| `esInstance` | `string` | `""` | Everything 命名实例；留空连接默认实例。非空时向 `es.exe` 传 `-instance <name>`，在 `ipc` 中匹配窗口类 `EVERYTHING_TASKBAR_NOTIFICATION_(<name>)` |
+| `fallback` | `"builtin" \| "fast-walk" \| "error"` | `"builtin"` | 后端失败时的回退策略：委托原内置 `glob`、执行迭代 BFS `fast-walk`、或直接抛错 |
+| `maxResults` | int（`1`–`100000`） | `100` | 默认返回条数上限，也是 `input.limit` 的硬上限 |
+| `timeoutMs` | int（`50`–`120000`） | `5000` | 后端阶段总超时预算（毫秒）；`auto` 下多次尝试共享该预算，`ipc`/`native` 含排队等待时间 |
+| `maxOutputBytes` | int（`1024`–`67108864`） | `4194304`（4 MiB） | `es`、`native`、`ipc` 子进程 stdout 最大字节数；同时也限制 JS 侧 IPC 累积保留结果的字节数 |
+| `probeCacheMs` | int（`0`–`600000`） | `30000` | `auto` 模式下缓存可用后端（`ipc` / `http` / `es`）的毫秒数；失败立即失效，`0` 关闭缓存。不用于显式 `native` |
 | `allowExternalPaths` | `boolean` | `false` | 是否允许 `path` 指向工作区外（仍须通过 `external_directory` 权限断言，且结果限定在该 `path` 内） |
-| `excludeDirs` | `string[]` | `["node_modules", ".git", "dist", "build"]` | 排除的目录名；模式中显式点名可豁免（如 `dist/**/*.js`）。传 `[]` 可关闭 |
-| `respectGitignore` | `boolean` | `false` | 是否应用搜索根目录下 `.gitignore` 的基础规则（不支持嵌套 `.gitignore`、`.git/info/exclude`、全局 gitignore） |
-| `caseSensitive` | `boolean` | Windows 上 `false`（其他平台 `true`） | 本地精确匹配是否区分大小写 |
-| `maxDepth` | int（1–1024） | `64` | `fast-walk` 最大遍历深度 |
-| `debug` | `boolean` | `false` | 输出更详细的回退日志到 stderr（不打印凭据） |
-| `esArgsPrefix` | `string[]` | `[]` | 仅供测试/包装器在 `es.exe` 参数前插入前缀（如配合 `esPath: "node.exe"` 跑 mock）；普通用户勿配置 |
-| `selfTest` | `object` | 未开启 | 仅测试用：显式配置后才注册临时自检 RPC 并写自检 JSON；正常使用不开放任何 RPC。字段：`outFile`（必填，输出路径）、`pattern`（默认 `"**/*.ts"`）、`fixtureRel`（默认 `""`） |
+| `excludeDirs` | `string[]` | `["node_modules", ".git", "dist", "build"]` | 排除目录名；模式中以字面量段显式点名时豁免（如 `dist/**/*.js`）。传 `[]` 关闭。作用于 `native`、`ipc`、`http`、`es` 和 `fast-walk`（不影响 `builtin`） |
+| `respectGitignore` | `boolean` | `false` | 应用 `<searchRoot>/.gitignore` 的基础规则（仅普通文件且 `<= 256 KiB`）。不支持嵌套 `.gitignore`、`.git/info/exclude` 与全局 gitignore |
+| `caseSensitive` | `boolean` | `win32` 上 `false`（其他平台 `true`） | 本地 glob 匹配（`compileGlob` / Rust `Matcher`）是否区分大小写 |
+| `maxDepth` | int（`1`–`1024`） | `64` | `native` 与 `fast-walk` 的最大遍历深度 |
+| `debug` | `boolean` | `false` | 将每次回退原因输出到 stderr（否则按 `backend\|fallback\|reason` 前缀去重）；不打印凭据 |
+| `esArgsPrefix` | `string[]` | `[]` | 仅供测试/包装器在 `es.exe` 参数前插入前缀（如配合 `esPath` 运行 Node mock）；普通用户勿配 |
+| `selfTest` | `object` | 未启用 | 仅供测试：启用启动自检报告和临时 RPC `/api/rpc/opencode-everything-glob/selftest`。字段：`outFile`（必填）、`pattern`（默认 `"**/*.ts"`）、`fixtureRel`（默认 `""`） |
 
 ### 环境变量（`options` 优先级更高）
 
 | 环境变量 | 对应选项 |
 |---|---|
-| `OPENCODE_EVERYTHING_GLOB_BACKEND` | `backend` |
+| `OPENCODE_EVERYTHING_GLOB_BACKEND` | `backend`（`auto` / `ipc` / `native` / `http` / `es`） |
 | `OPENCODE_EVERYTHING_GLOB_HTTP_URL` | `httpUrl` |
 | `OPENCODE_EVERYTHING_GLOB_ES_PATH` | `esPath` |
 | `OPENCODE_EVERYTHING_GLOB_ES_INSTANCE` | `esInstance` |
@@ -106,53 +207,107 @@ git clone https://github.com/lilixxs/opencode-everything-glob.git
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `pattern` | `string`（必填） | Glob 模式，如 `**/*.ts`、`src/**/*.{ts,tsx}` |
-| `path` | `string`（可选） | 搜索目录，默认 `"."`（工作区根）。默认不允许解析到工作区之外 |
-| `hidden` | `boolean`（可选） | 是否包含点开头的隐藏文件/目录，默认 `false` |
-| `limit` | `number`（可选） | 本次最大返回条数，默认取 `maxResults`，并被其封顶 |
+| `path` | `string`（可选） | 搜索目录，默认 `"."`（工作区根目录） |
+| `hidden` | `boolean`（可选） | 是否包含点开头文件/目录，默认 `false` |
+| `limit` | `number`（可选） | 本次返回上限；向下取整并被 `maxResults` 封顶（为 `0` 时返回空且 `metadata.backend = "none"`） |
 
-## 后端选择与常见问题
+## 后端行为与 `auto` 条件
 
-**`auto`（默认）**：先试 HTTP，失败再试 `es.exe`；成功后缓存 `probeCacheMs` 毫秒，期间直接走缓存的后端，失败即缓存失效。两次尝试合计不超过 `timeoutMs`。
+可在工具返回结果的 `metadata.backend` 中确认实际后端：`"ipc"`、`"native"`、`"http"`、`"es"`、`"builtin"`、`"fast-walk"`，或 `"none"`（`limit === 0`）。`metadata.truncated` 表示达到 `limit` 或后端仍有更多候选。`metadata.skipped` 仅由 `native` 返回。
 
-**只有 `es.exe` 时**：设 `"backend": "es"`。确保 Everything GUI 正在运行，否则 `es.exe` 会报 IPC 错误（退出码 7/8），插件随后按 `fallback` 处理。
+| 模式 | 需 Rust 二进制 | 需 Everything | 行为与探测顺序 | 失败时回退 |
+|---|---|---|---|---|
+| `ipc` | 是 | 是（主程序窗口，非仅 `-svc`） | 直连 `WM_COPYDATA`（Everything SDK v1 Unicode），支持分页 | 是（按 `fallback`） |
+| `native` | 是 | 否 | 本地 Win32 流式遍历（`GetFileInformationByHandleEx`），实时文件系统 | 是（按 `fallback`） |
+| `http` | 否 | 是（HTTP Server 插件） | 单次 `GET /?json=1&path_column=1...`（无凭据，32 MiB 上限） | 是（按 `fallback`） |
+| `es` | 否 | 是（GUI 客户端） | 单次调用 `es.exe`（`shell: false`，`-argv -cp 65001 -txt ...`） | 是（按 `fallback`） |
+| `auto` | 仅走 `ipc` 时 | 是 | **不会尝试 `native`。** 详见下方条件 | 是（按 `fallback`） |
 
-**只有 HTTP 时**：设 `"backend": "http"` 和正确的 `httpUrl`。Everything HTTP 仅 Basic 认证且无 TLS，请只绑定 `127.0.0.1`、不设密码、可关闭文件下载；本插件不配置也不发送凭据，服务器启用认证会收到清晰的 401/403 报错。
+### `auto` 探测规则
 
-**`esInstance` 为什么默认留空**：多数机器只有一个默认 Everything 实例，`es.exe` 不带 `-instance` 即连默认实例。仅在同机存在多个命名 Everything 实例（例如官方版 + 第三方软件自带的 Everything 服务）时才需要填写，且实例名必须与 Everything 配置中的实例名完全一致——填错会导致连不上。不确定就留空。
+依据 `src/executor.js`：
 
-**索引延迟**：Everything 是索引式搜索，刚写入、尚未入库的新文件不会出现在 HTTP/ES 结果中；刚删除的文件会被本地 `fs.statSync` 存在性检查剔除。需要立即看到最新文件时，改用 `fallback: "builtin"` 的原生 glob 语义即可（回退路径不走 Everything）。
+1. 只要以下任一条件成立，`configured` 即为 `true`：`esPath !== "es.exe"`、`esArgsPrefix.length > 0`、`esInstance` 非空，或 `httpUrl !== "http://127.0.0.1:8080"`。
+2. 当 `!configured && nativeAvailable()` 时，`auto` 顺序为 `["ipc", "http", "es"]`。
+3. 否则，`auto` 顺序为 `["http", "es"]`（不尝试 `ipc`）。
+4. 若 `probeCacheMs` 缓存的后端仍在有效期内且位于本次候选列表中，会被提前到首位。成功则刷新缓存，失败则立即失效。所有尝试共享同一个 `timeoutMs` 预算（单次至少获得 `50 ms`，不超过剩余预算）。
 
-**权限与工作区限制**：`allowExternalPaths: false`（默认）时，`path` 解析后越出工作区直接报错，且所有后端返回的候选都必须位于解析后的 `path` 内、工作区内，并通过 `realpath` 二次校验（防 junction/符号链接逃逸）。设为 `true` 后仍需 `external_directory` 权限断言通过。
+> **关于 `auto` 中 `httpUrl` 的注意**：`src/config.js` 会用 `new URL(String(raw.httpUrl)).toString()` 归一化显式传入的 `httpUrl`，将 `"http://127.0.0.1:8080"` 变为 `"http://127.0.0.1:8080/"`。因此即使显式写入默认地址，也会触发 `cfg.httpUrl !== "http://127.0.0.1:8080"`，导致 `auto` 跳过 `ipc`。要走 IPC，请省略 `httpUrl` 或显式设置 `"backend": "ipc"`。
 
-**`excludeDirs` 的作用范围**：仅作用于本插件的过滤路径（Everything 后端与 `fast-walk` 回退），**不影响 `builtin` 回退**（原生 glob 的行为）。模式中显式点名的目录可豁免排除，例如 `dist/**/*.js` 不会被 `dist` 排除。
+### 分页机制（`ipc` 与 `http`/`es`）
 
-**为什么默认回退到 `builtin`**：保证未启用 Everything 时行为与原生 `glob` 完全一致；回退委托的是替换前捕获的原内置 execute（非按名字调用），并有 `AsyncLocalStorage` 防重入保护，不会递归。
+- **`ipc`（分页）**：通过 `computeBackendFetchCount` 计算 `fetchCount = Math.min(Math.max(limit * 4, 100), 20_000)`。从 `offset = 0`、`size = Math.min(fetchCount, 1024)` 开始拉页，之后每页 `size = Math.min(size * 2, 1024)`（Rust 端接受的 IPC 单页上限为 `20000`，JS 端当前限制为每页最多 `1024`）。
+  - 内存中仅保留已命中结果（`entries`、`seen`）与当前页；`retainedBytes`（每条按 `Buffer.byteLength(path) + 1` 计算）超过 `maxOutputBytes` 时抛错。
+  - 当 `pattern` 不含 `{`、`}`、`\` 时，`buildEverythingQuery(..., true)` 会提取安全的固定目录前缀以缩小 Everything 索引查询范围。
+  - 翻页步长 `offset += page.items.length + page.skipped`（Rust 因越界或非规范路径组件跳过的记录也计入偏移，避免死循环）。凑满 `limit` 条命中或 Everything 返回 `!page.truncated` 时停止；若 `consumed === 0` 或 `consumed > size` 则抛错。
+  - `ipc` **不在 Rust 中执行 glob 匹配**，也**不返回 `metadata.skipped`**；精确 glob 匹配、`excludeDirs`、`respectGitignore`、`statSync` 与 `realpath` 复核均在 JS（`src/filter.js`）完成。
+- **`http` 与 `es`（单次请求）**：仅按 `offset = 0` 请求一次 `computeBackendFetchCount(limit)` 条，无分页循环。
+  - `http` 响应体上限 32 MiB；拒绝 HTTP 401/403（不发送凭据）与重定向（`redirect: "error"`）。
+  - `es` 退出码 `0` 为成功、`9`（无结果）按空结果处理；退出码 `7`/`8` 表示 Everything IPC 不可用或返回异常。
+
+### `native` 遍历与回退细节
+
+- **`native`**：使用 Win32 `GetFileInformationByHandleEx`（`FileFullDirectoryInfo`），打开目录时附带 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`。重解析点（符号链接/联接点）静默跳过（不计入 `skipped`）；非法 UTF-16 名称、损坏目录记录与无权限/打开失败的目录计入 `skipped`（输出为 `metadata.skipped`）。`limit > 1` 时最多 4 个 scoped 线程经有界通道（容量 8）并发枚举顶层子树，因此顺序不确定。匹配、`excludeDirs` 与根目录 `.gitignore` 在 Rust 中执行；JS 仍独立复核 `realpath`、边界、`statSync` 与去重。
+- **回退策略**：
+  - `"builtin"`（默认）：直接调用替换前捕获的原内置 `execute` 引用，配合 `AsyncLocalStorage` 与 `SELF_EXECUTE` 符号防止递归。若原内置函数不可用或检测到重入，自动降级为 `fast-walk`。
+  - `"fast-walk"`：迭代式 BFS（`src/walk.js`，每批 32 个 `fs.readdir`，目录项排序，不进入符号链接），超时为 `Math.max(timeoutMs, 1000)`，`collectLimit = Math.min(Math.max(limit * 8, limit + 50), 5000)`。
+  - `"error"`：直接抛出后端错误原因。
+
+## 权限与工作区边界
+
+`src/executor.js` 中以下检查均在后端/回退 `try/catch` **之外**执行：
+
+1. 校验 `pattern`（非空字符串）、`limit`（有限非负数，截断至 `maxResults`）与 `path`（支持 `file://` 转本地路径；拒绝其他长度 > 1 的 URI scheme 以及 `C:foo` 类盘符相对路径；目标必须存在且为目录）。
+2. 默认 `allowExternalPaths: false` 时，`path` 的 `realpath` 若超出 `workspaceReal` 直接抛错。
+3. 当 `ctx.permission.assert` 可用且 `toolCtx.sessionID` 为非空字符串时，先断言 `action: "glob"`、`resources: [pattern]`。若启用了 `allowExternalPaths: true` 且 `path` 在工作区外，额外断言 `action: "external_directory"`、`resources: [searchRoot]`。拒绝直接抛错。
+4. 非法 glob 模式（`GlobPatternError`）直接抛错。
+5. 所有后端返回的候选均须经过 `src/filter.js`：位于 `searchRoot` 内（非其自身）、默认位于 `workspaceDir` 内、通过 `fs.statSync` 存在性检查，并以 `safeRealpath` 对 `searchReal` 及（默认）`workspaceReal` 二次校验，防止符号链接/联接点逃逸。
+
+`excludeDirs` 与 `respectGitignore` 仅作用于 `native`、`ipc`、`http`、`es`、`fast-walk`，**不影响 `builtin` 回退**。
 
 ## 已知限制
 
-- 仅 Windows；本地磁盘路径（Everything 未索引的远程/虚拟文件系统不在范围内）。
-- `respectGitignore` 只支持搜索根目录下 `.gitignore` 的常见规则，不支持嵌套 `.gitignore`、`.git/info/exclude` 与全局 gitignore。
-- Everything 全盘索引可能返回大量候选，插件本地二次过滤；搜索根很大且模式很严时，可能出现截断的保守提示（`truncated: true`）。
-- HTTP 响应体上限 32 MiB；`es.exe` 输出上限由 `maxOutputBytes` 控制。
+- **仅 Windows**：不支持 Linux 或 macOS（`"os": ["win32"]`）。
+- **Everything 索引延迟**：`ipc`、`http`、`es` 查询 Everything 索引，刚写入且尚未入库的文件可能缺失；已删除文件会在本地通过 `fs.statSync` 过滤。`fallback: "builtin"` 仅在后端*失败*时触发，不是实时性开关。需要实时结果请使用 `"backend": "native"`。
+- **IPC 窗口要求**：`ipc` 需要 Everything 主程序窗口（`EVERYTHING_TASKBAR_NOTIFICATION`）；仅运行 `-svc` 服务而无客户端窗口时无法响应 `ipc` 查询。
+- **仅根目录 `.gitignore`**：`respectGitignore` 仅解析 `<searchRoot>/.gitignore` 的基础规则（`<= 256 KiB`），不支持嵌套 `.gitignore`、`.git/info/exclude` 与全局 gitignore。
+- **大候选集与截断**：`http` 与 `es` 仅做一次过采样请求（`fetchCount` 上限 `20000`），严格过滤时可能返回保守的 `metadata.truncated: true`。`http` 响应体上限 32 MiB；`es`/`native`/`ipc` 的 stdout（及 JS 侧 IPC 累积结果）受 `maxOutputBytes` 限制。
+- **Native 请求边界**：`native/src/main.rs` 要求单行请求 JSON `< 4 MiB`、`limit` `1..=100000`、`maxDepth` `1..=1024`、`patterns` `1..=256`、`rules` `<= 4096`（每条规则展开后 `<= 256` 个模式，总字节 `<= 256 KiB`）。辅助进程单行 stdout 上限 `65536` 字符。
+- **Native 顺序与重解析点**：`native` 输出无序，且静默跳过重解析点。
 
 ## 工作原理（简述）
 
-1. 校验 `pattern` / `path` / `limit`，解析搜索根目录并做工作区边界检查。
-2. 执行 `ctx.permission.assert({ action: "glob", resources: [pattern], ... })`；工作区外再断言 `external_directory`。权限失败直接抛错。
-3. Everything 后端返回候选路径后，本地二次过滤：范围约束、`realpath` 防符号链接逃逸、glob 精确匹配、`excludeDirs`、可选 gitignore、磁盘存在性校验。
-4. Everything 阶段整体受 `timeoutMs` 约束；失败后按 `fallback` 回退（`builtin` 委托原内置实现，`fast-walk` 迭代遍历，`error` 直接抛错）。回退不递归、不绕过权限。
+1. 校验 `pattern`、`path`、`limit`，解析 `searchRoot`/`searchReal` 并检查工作区边界。
+2. 断言 `action: "glob"`（工作区外额外断言 `external_directory`），失败直接抛错。
+3. 路由至 `native`，或进入 `runEverythingStage`（`ipc` / `http` / `es` / `auto`，支持 `probeCacheMs` 与共享 `timeoutMs` 预算）。`ipc` 与 `native` 共用 4 并发 / 64 队列与 1.5 秒空闲 Rust 进程。
+4. 在 `src/filter.js` 中统一过滤与格式化（边界、`realpath`、`statSync`、去重；非 `native` 后端同时执行精确 glob 匹配、`excludeDirs`、`respectGitignore`）。
+5. 后端失败（且调用方未取消）时执行 `fallback`（`builtin`、`fast-walk` 或 `error`）。
 
-## 测试
+## 命令与测试
+
+所有脚本定义于 `package.json`：
 
 ```bash
-npm test              # node --test test/*.test.js（单元测试）
-npm run test:isolated # 隔离环境启动真实 OpenCode Server 的集成测试
+npm test                            # node --test test/*.test.js（单元测试，无需 Rust）
+npm run build:native                # node scripts/cargo.mjs build（cargo build --release --locked）
+npm run test:native                 # build:native + cargo test --locked + node --test test/native*.test.js
+npm run bench:native                # 仅跑基准（需先构建）：对比 Rust native 与 JS fast-walk
+                                    #   可选参数：[dirs]（默认 100 目录 x 100 文件 = 10,000 文件，上限 1000）
+npm run bench:ipc                   # 仅跑基准（需先构建，且需运行 Everything 与 es.exe）：
+                                    #   对比 Rust ipc 与 es.exe 检索 native/src（*.rs），各 10 轮
+                                    #   可选参数：[esPath]（默认 "es.exe"）
+npm run test:isolated               # 隔离环境真实 OpenCode Server 集成测试（mock HTTP/es + 若已构建含 native）
+npm run test:isolated -- --live-ipc # 在上述基础上追加真实 rust-ipc 场景（backend: "auto"，
+                                    #   fallback: "error"，断言 metadata.backend === "ipc" 且 count === 2）
 ```
+
+- `npm run bench:native` 与 `npm run bench:ipc` **不会**自动构建 Rust 二进制，请先执行 `npm run build:native`。两者都会校验对比后端的排序结果集完全一致，并输出 `firstMs`、`medianMs`、`maxMs`。
+- `npm run test:isolated` 并非开箱即用：`scripts/test-isolated-server.mjs` 硬编码了本机 OpenCode Server 运行时路径（`serve.mjs` / `OpenCode.exe`）。在其他机器运行前请先检查并调整这些路径。附加 `--live-ipc` 还需已构建 Rust 二进制且 Everything 主程序正在运行。
 
 ## 相关文档
 
-- [AGENT-SETUP.md](./AGENT-SETUP.md) — 让另一个 Agent 代为安装/验证本插件的提示词与排障速查
-- [CONTRIBUTION.zh-CN.md](./CONTRIBUTION.zh-CN.md) — 贡献指南：环境准备、仓库结构、不可逾越的底线、PR 流程
+- [AGENT-SETUP.md](./AGENT-SETUP.md) — 面向另一个 Agent 的安装指南、可复制提示词与排障速查（Windows：`ipc`、`native`、`es`、`http`）
+- [CONTRIBUTION.md](./CONTRIBUTION.md) | [CONTRIBUTION.zh-CN.md](./CONTRIBUTION.zh-CN.md) — 贡献指南、核心底线与 PR 流程
 
 ## 许可证
 

@@ -1,146 +1,135 @@
 # AGENT-SETUP：让另一个 Agent 帮你安装 opencode-everything-glob
 
-本文档给「把本文档里的 prompt 交给另一个 Agent（如 OpenCode 会话）执行」的人看。读完第 1 部分即可判断要不要用；第 2 部分是可直接复制的 prompt。
+本文档提供给把第 2 部分提示词交给另一个 Agent（如 OpenCode 会话）在 Windows 本机执行的使用者。仅替换 `glob` 工具实现，不触碰 `grep`；零 npm 运行时依赖（见 `package.json`：`os: ["win32"]`、`engines.node: ">=22.18.0"`）。
 
 ---
 
-## 第 1 部分：使用说明与原理（1 分钟看懂）
+## 第 1 部分：路线、规则与配置入口
 
-### 这是什么
+### 后端路线（默认推荐 `ipc`）
 
-`opencode-everything-glob` 是一个 OpenCode 插件：用 Everything 的索引结果替代内置 `glob` 工具（`grep` 完全不动）。本仓库即插件本体。本文档的 prompt 会让另一个 Agent 在你的机器上：确认 Everything 状态 → 备份并修改你的 `opencode.json` → 验证插件生效。
+| 后端 | 定位 | 构建 Rust | 需 Everything | 关键说明 |
+|---|---|---|---|---|
+| `ipc` | **默认推荐** | 是 | 主程序（非仅 `-svc`） | 经 `WM_COPYDATA` 直连 Everything 索引，无需 `es.exe` 或 HTTP Server；窗口类 `EVERYTHING_TASKBAR_NOTIFICATION`（命名实例 `_(<esInstance>)`）；受索引延迟影响；不返回 `metadata.skipped` |
+| `native` | 可选（实时遍历） | 是 | 否 | 同一 Rust 二进制本地遍历，无索引延迟；不跟随符号链接/联接点；返回 `metadata.skipped`；不进入 `auto` 缓存 |
+| `es` | 可选（免构建） | 否 | 主程序 | 需用户自行放置 `es.exe`；退出码 `7`/`8` 为 IPC 不可用，`9` 视为空结果 |
+| `http` | 可选（免构建） | 否 | 是 | 需用户自行启用仅绑定 `127.0.0.1` 的无认证 HTTP Server；响应体上限 32 MiB；不支持凭据（401/403） |
+| `auto` | 源码默认 | 视情况 | 视情况 | 仅在 `esPath`、`esInstance`、`httpUrl`、`esArgsPrefix` 全为默认且 Rust 二进制存在时按 `ipc → http → es` 尝试；否则跳过 `ipc` 只试 `http → es`。**不会**尝试 `native` |
 
-### 前提条件
+> **实测行为（为何推荐显式 `"backend": "ipc"`）**：`src/config.js` 会用 `new URL(...).toString()` 归一化 `httpUrl`，显式填写默认 `"http://127.0.0.1:8080"` 会补尾斜杠变成 `"http://127.0.0.1:8080/"`，而 `src/executor.js` 按 `!== "http://127.0.0.1:8080"` 判断已配置，因此 `auto` 会跳过 `ipc`。显式设置 `"backend": "ipc"` 可避免误偏离。
 
-- Windows 系统，Everything（1.4 或 1.5a）已安装，且索引已建立、正在运行。
-- **HTTP Server 必须由你自己开启**：插件不会、也不应替你修改 Everything 的设置、防火墙、认证或系统服务。1.5a 的 HTTP Server 还是独立插件，需要你按官方说明自行安装并启用（绑定 `127.0.0.1`）。不启用 HTTP 也可以用 `es.exe` 后端，但 `es.exe` 同样需要你自己下载放置。
-- 你有 `~/.config/opencode/opencode.json`（Windows 通常为 `C:\Users\<用户名>\.config\opencode\opencode.json`）的读写权限。
-- OpenCode 使用的 Node 运行时由 OpenCode/OpenChamber 自带即可，插件零运行时依赖。
+### 6 步概览（与第 2 部分提示词一一对应）
 
-### prompt 会让另一个 Agent 做的 7 步
+1. **只读体检**：检查 Windows、Node.js（`>= 22.18.0`）、Rust/Cargo（`native/Cargo.toml`：`rust-version = "1.85"`）与链接器、Everything 主程序/服务状态、可选 `es.exe`/HTTP，以及用户级 `opencode.json`（脱敏）。
+2. **克隆/复用与按需构建**：克隆或安全复用仓库；`ipc`/`native` 分支运行 `npm run build:native` 生成固定产物 `native\target\release\everything-glob.exe`。
+3. **以源码为准核对配置**：对照 `src/config.js`（`DEFAULTS`、`ENV_MAP`、`normalizeOptions`）与 `src/executor.js` 核对最终 `options`。
+4. **备份并幂等更新 `opencode.json`**：先生成 `opencode.json.bak-YYYYMMDD-HHMMSS`，仅新增或原地更新匹配条目，写后 `JSON.parse` 校验。
+5. **校验实际后端（防回退误判）**：用 `limit > 0` 调用 `glob`，核对 `metadata.backend`、`metadata.fallbackReason` 与 stderr 日志；无法获取时标“待确认”。
+6. **汇报与回滚说明**：汇报体检结果、备份路径、脱敏配置差异、实际后端校验结论及回滚/卸载方法。
 
-1. **只读体检**：确认 Everything 进程/服务是否在跑、索引是否可用；检查 `es.exe`（`where es.exe` 和常见安装路径）与 HTTP Server 端口。
-2. **定位配置**：找到用户级 `~/.config/opencode/opencode.json`，只读检查其中的 `plugins` 数组；全程不打印 `apiKey`/`token`/`password` 等敏感字段。
-3. **克隆插件**：把仓库 `https://github.com/lilixxs/opencode-everything-glob` 克隆到 `Windows 用户目录\tools\opencode-everything-glob`（或你指定的 tools 目录）；目录已存在则 `git pull` 或直接复用，不强行覆盖本地改动。
-4. **备份再改配置**：先带时间戳备份 `opencode.json`（如 `opencode.json.bak-20261224-153000`），然后**只新增/更新**与本插件 `package` 路径匹配的插件条目，其余配置原样保留，写后 `JSON.parse` 校验。
-5. **写入推荐配置**：配置项以本仓库 `src/config.js` 为准（见下），执行 Agent 会逐项与源码核对，缺多以源码为准。
-6. **验证后端**：用一次测试 `glob` 调用检查匹配结果与 `excludeDirs`（`node_modules` 等应被排除）或返回的 `metadata.backend`；若落到 `builtin`，提示你检查 `esPath` / Everything 是否在运行。
-7. **汇报与回退**：汇报实际生效的后端、配置差异摘要（脱敏）与验证结果；给出回退方法。
+### 配置说明与安全底线
 
-### 写入的推荐配置（以 `src/config.js` 为准）
-
-```json
-{
-  "backend": "es",
-  "esPath": "C:\\path\\to\\es.exe",
-  "esInstance": "",
-  "fallback": "builtin",
-  "maxResults": 100,
-  "timeoutMs": 5000,
-  "excludeDirs": ["node_modules", ".git", "dist", "build"],
-  "respectGitignore": false,
-  "allowExternalPaths": false
-}
-```
-
-说明：
-
-- `backend` 推荐填 `"es"`；`src/config.js` 中的代码默认值是 `"auto"`（先 HTTP 后 ES 并带缓存），其余未列出的选项（如 `httpUrl`、`maxOutputBytes`、`probeCacheMs`、`caseSensitive`、`maxDepth`、`debug`）一律沿用 `src/config.js` 的默认值。执行 Agent 必须以源码为准核对全部 option。
-- `esPath` 填你实际检测到的 `es.exe` 绝对路径；找不到时保留 `"es.exe"`（依赖 PATH）并在报告中提示。
-- `esInstance` 为空字符串表示默认 Everything 实例；多实例环境可填实例名（对应 `es.exe -instance <name>`）。
-- `fallback: "builtin"` 保证 Everything 不可用时无缝退回原生 `glob`；`maxResults`/`timeoutMs`/`excludeDirs` 与源码默认一致。
-- 全部配置项、环境变量覆盖（`OPENCODE_EVERYTHING_GLOB_*`）与告警行为见 `src/config.js`（`DEFAULTS`、`ENV_MAP`、`normalizeOptions`）。
-
-### 卸载
-
-- **只删 `plugins` 项**：从 `opencode.json` 的 `plugins` 数组中删除匹配本插件 `package` 路径的条目（目录绝对路径或 `index.js` 入口路径），保留其他一切配置；然后重载/重启 OpenCode。插件不写磁盘其他位置、不注册系统服务，无其他需要清理的残留。
-- 是否删除本地仓库目录 `tools\opencode-everything-glob` 由你决定；插件从未改动 Everything 设置，无需回滚 Everything 侧任何配置。
-
-### 安全边界（内置于 prompt）
-
-- 不读取、不打印、不外泄 `apiKey`/`token`/`password`；编辑前备份；只动 `plugins` 数组。
-- 权限拒绝不得绕过；禁止修改 Everything 防火墙/认证/系统服务；拒绝时停止并汇报。
-- 插件权限行为见 `src/index.js`：每次调用仍走 `ctx.permission.assert`，越权/越界直接报错而非回退。
+- **完整选项与环境变量**：参见 [README.zh-CN.md](./README.zh-CN.md)（中文基础选项）；`ipc` / `native` 新增行为及全部默认值一律以 [src/config.js](./src/config.js) 与 [README.md](./README.md) 为准。
+- **关键要点**：
+  - `OPENCODE_EVERYTHING_GLOB_DEBUG` 仅在值为 `"1"` 时生效；`esArgsPrefix` 与 `selfTest` 仅供测试，正常使用勿配置。
+  - `excludeDirs` 作用于 `ipc`、`native`、`es`、`http`、`fast-walk`，**不作用于 `builtin` 回退**。
+  - `npm run bench:ipc`（见 `scripts/bench-ipc.mjs`）会同时调用 `ipc` 和 `es.exe`，无 `es.exe` 时不可用作纯 `ipc` 校验。
+- **权限、备份与回滚**：
+  - 权限与越界校验在回退 `try/catch` 之外执行，拒绝或越界直接抛错，绝不回退绕过。
+  - 绝不读取、打印或外泄凭据；不改 Everything 防火墙/认证/系统服务/注册表；不代开 HTTP Server 或擅自安装软件。
+  - 配置写坏用 `opencode.json.bak-YYYYMMDD-HHMMSS` 恢复；卸载仅需从 `plugins` 数组删除本插件条目并重载/重启 OpenCode。
 
 ---
 
-## 第 2 部分：可直接复制的 prompt
+## 第 2 部分：可直接复制的 Agent 安装提示词
 
 ```text
-你是在 Windows 上为我安装并验证 opencode-everything-glob（OpenCode 插件，用 Everything 索引加速内置 glob）的 Agent。严格按以下步骤执行；任何一步被拒绝或失败，立即停止并汇报，不要绕过。
+你是在 Windows 上为我安装并验证 opencode-everything-glob（仅替换 glob，不触碰 grep）的 Agent。任何一步被拒绝、缺少前提或失败，立即停止并汇报，不要绕过。
 
-仓库地址：https://github.com/lilixxs/opencode-everything-glob
+仓库地址（package.json）：https://github.com/lilixxs/opencode-everything-glob.git
 
-硬性规则（全程有效）：
-1. 绝不读取、打印、记录或外泄任何 apiKey、token、password 或其他凭据；读 opencode.json 时对敏感字段脱敏后再展示。
-2. 只允许修改用户 opencode.json 的 plugins 数组（新增或更新本插件条目）；其他配置原样保留，一个字节都不动。
-3. 编辑 opencode.json 前，先带时间戳备份（如 opencode.json.bak-YYYYMMDD-HHMMSS），并在汇报中给出备份路径。
-4. 权限拒绝不得绕过；禁止修改 Everything 的防火墙规则、认证设置、系统服务、计划任务或注册表；禁止替我开启 Everything HTTP Server 或安装软件——这些是我的决定，你只能告知我该怎么做。
-5. 不确定或被拒绝时：停止并汇报，不自行扩大操作范围。
+硬性规则：
+1. 绝不读取、打印或外泄 apiKey、token、password 等凭据；读取 opencode.json 时脱敏。
+2. 只允许修改用户级 opencode.json 的 plugins 数组中匹配本插件的条目（幂等新增或原地更新），其余配置原样保留。
+3. 改写 opencode.json 前必须先备份为 opencode.json.bak-YYYYMMDD-HHMMSS，并在汇报中给出备份路径。
+4. 不绕过权限拒绝；不改 Everything 防火墙/认证/系统服务/计划任务/注册表；不代开 HTTP Server 或未经我同意安装软件、重启进程。
+5. 遇 JSONC（含注释/尾逗号）导致 JSON.parse 失败时，停止并汇报让我处理，不强行删注释重写。
+6. 禁止仅凭“返回了文件列表”判定成功，必须核对 metadata.backend；缺少该字段则实际后端必须标为“待确认”，stderr 仅为可选辅助证据。
 
-步骤：
+路线选择：
+- 默认推荐：执行 npm run build:native 后显式配置 "backend": "ipc"，直连运行中的 Everything 主程序。
+- 可选分支（仅在我指定或默认前提缺失且经我确认后采用）："native"（同一 Rust 二进制本地遍历，无 Everything）、"es"（免构建，需已有 es.exe 且 Everything 主程序运行）、"http"（免构建，需我已启用仅绑定 127.0.0.1 的无认证 HTTP Server）。
+- 勿用 "auto"：显式填默认 httpUrl（会补尾斜杠为 "http://127.0.0.1:8080/"）或非默认 esPath/esInstance/esArgsPrefix 时，auto 会跳过 ipc 只试 http → es，且永不尝试 native。
 
 第 1 步（只读体检）：
-- 检查 Everything 是否在运行：进程列表（如 Get-Process Everything / tasklist）、是否有 `-svc` 服务实例；索引是否可用只能间接判断，不要修改任何 Everything 设置。
-- 检查 `es.exe`：先 `where.exe es`，再查常见路径（如 C:\Program Files\Everything 1.5a\、C:\Program Files\Everything\、%USERPROFILE%\tools\es\ 等）与是否在 PATH 中。
-- 检查 Everything HTTP Server 是否可达：按需探测 http://127.0.0.1:8080 及常见端口（只读探测；注意 80 端口常被其他服务占用，200 响应不等于是 Everything）。
-- 定位用户级配置：通常是 ~/.config/opencode/opencode.json（Windows 上即 C:\Users\<用户名>\.config\opencode\opencode.json）。只读列出 plugins 数组内容（脱敏），不打印其他敏感字段。
+- 检查 Windows（win32）、Node.js（>= 22.18.0）。
+- 检查 Rust/Cargo（>= 1.85，见 native/Cargo.toml）与 Windows 链接器（MSVC 或 GNU）；cargo 不在 PATH 时检查 %CARGO_HOME%\bin\cargo.exe 与 %USERPROFILE%\.cargo\bin\cargo.exe。
+- 只读检查 Everything 进程与服务，区分主程序运行与仅 -svc 服务（ipc 与 es 均需主程序窗口 EVERYTHING_TASKBAR_NOTIFICATION，命名实例为 EVERYTHING_TASKBAR_NOTIFICATION_(<实例名>)）。
+- 按需只读检查 es.exe（where.exe es 及常见目录）或我指定的 httpUrl。
+- 定位用户级配置（通常为 %USERPROFILE%\.config\opencode\opencode.json），检查能否 JSON.parse，并脱敏列出 plugins 中已有相关条目。
 
-第 2 步（克隆或复用）：
-- 目标目录：建议放在 Windows 用户目录下的 tools\opencode-everything-glob（即 %USERPROFILE%\tools\opencode-everything-glob）；若我明确指定了其他 tools 目录，按我的指定来。
-- 若目录已存在且为该仓库的 git 工作区：先 git status；无本地改动则 git pull 更新后复用；有本地改动则不强行覆盖、不 reset，直接复用现有代码并提示我，或停下来问我。
-- 若不存在：git clone https://github.com/lilixxs/opencode-everything-glob 到该目录。
+第 2 步（克隆/复用与按需构建）：
+- 目录默认建议 %USERPROFILE%\tools\opencode-everything-glob（若我指定其他目录按我的来）。
+- 已存在且为该仓库时先 git status：无改动可 git pull 复用；有本地改动绝不 reset/覆盖，停止询问我。
+- 不存在则 git clone https://github.com/lilixxs/opencode-everything-glob.git <目标目录>。
+- 若走 "ipc" 或 "native"：工具链齐全则在仓库目录执行 npm run build:native（scripts/cargo.mjs 调用 cargo build --release --locked --target-dir target），确认生成 <目标目录>\native\target\release\everything-glob.exe（路径固定相对插件目录，不可配置）；缺少工具链则停下来询问我是否安装 Rust 或改走 es/http。
 
 第 3 步（核对配置，以源码为准）：
-- 读取仓库内 src/config.js，逐项核对下面“推荐配置”中的每个 option；另外通读 DEFAULTS、ENV_MAP、normalizeOptions，确认全部配置项的键名、类型、合法取值与默认值。缺项、多项或取值不符时，一律以 src/config.js 源码为准修正，并在汇报中说明差异。
-- 推荐配置（backend 固定用 es；esPath 用第 1 步检测到的绝对路径，检测不到则填 "es.exe" 并提示我）：
+- 读取 src/config.js（DEFAULTS、ENV_MAP、normalizeOptions）与 src/executor.js，核对键名、类型、范围与默认值（勿写 selfTest/esArgsPrefix；ipc 配置勿无故添加 httpUrl/esPath）。
+- 默认推荐 "ipc" 插件条目（合法 JSON，写入时替换为实际目录绝对路径；多实例才填 esInstance）：
   {
-    "backend": "es",
-    "esPath": "<检测到的 es.exe 绝对路径，或 \"es.exe\">",
-    "esInstance": "",
-    "fallback": "builtin",
-    "maxResults": 100,
-    "timeoutMs": 5000,
-    "excludeDirs": ["node_modules", ".git", "dist", "build"],
-    "respectGitignore": false,
-    "allowExternalPaths": false
+    "package": "C:\\tools\\opencode-everything-glob",
+    "options": {
+      "backend": "ipc",
+      "esInstance": "",
+      "fallback": "builtin",
+      "maxResults": 100,
+      "timeoutMs": 5000,
+      "excludeDirs": ["node_modules", ".git", "dist", "build"],
+      "respectGitignore": false,
+      "allowExternalPaths": false
+    }
   }
-- 注意：源码中 backend 的默认值是 "auto"，上面显式固定 "es" 是本安装的推荐选择；其余未列出的选项沿用 src/config.js 默认值，不要凭记忆编造选项名。
+- 若改选其他分支，仅替换 options 为对应合法 JSON：
+  - native：{"backend": "native", "fallback": "builtin", "maxResults": 100, "timeoutMs": 5000, "maxDepth": 64, "excludeDirs": ["node_modules", ".git", "dist", "build"], "respectGitignore": false, "allowExternalPaths": false}
+  - es：{"backend": "es", "esPath": "C:\\tools\\es\\es.exe", "esInstance": "", "fallback": "builtin", "maxResults": 100, "timeoutMs": 5000, "excludeDirs": ["node_modules", ".git", "dist", "build"], "respectGitignore": false, "allowExternalPaths": false}
+  - http：{"backend": "http", "httpUrl": "http://127.0.0.1:8080", "fallback": "builtin", "maxResults": 100, "timeoutMs": 5000, "excludeDirs": ["node_modules", ".git", "dist", "build"], "respectGitignore": false, "allowExternalPaths": false}
 
-第 4 步（备份并写入 opencode.json）：
-- 先备份：copy 一份带时间戳的 opencode.json.bak-YYYYMMDD-HHMMSS，报告备份路径。
-- 解析 opencode.json（必须能被 JSON.parse 解析；若是 JSONC 含注释，先原样保留注释结构再改，或明确告知我需要处理注释）；只新增或更新 plugins 数组中 package 路径匹配本插件目录（或其 index.js 入口）的那一个条目，其余插件和全部其他顶层字段原样保留。若不存在匹配条目，则追加一个新条目；不要重排、不要重写无关内容。
-- 条目形如：
-  {
-    "package": "<插件目录绝对路径，例如 C:\\Users\\<用户名>\\tools\\opencode-everything-glob>",
-    "options": { ...第 3 步确认后的推荐配置... }
-  }
-- 写回后立即用 JSON.parse 校验整个文件可解析；解析失败则从备份恢复并停止汇报。
-- 完成后提示我：需要重新加载配置或重启我管理的 OpenCode / OpenChamber 才能生效；未经我明确同意不要重启任何进程。
+第 4 步（备份并幂等更新 opencode.json）：
+- 若 opencode.json 不存在，停止询问我路径。
+- 先复制备份 opencode.json.bak-YYYYMMDD-HHMMSS 并确认存在且非空，再执行 JSON.parse。
+- 幂等更新 plugins：对路径做大小写、分隔符与尾斜杠归一化，同时识别对象条目（item.package）与字符串条目（包目录或其 index.js）。已匹配 1 条则原地更新；发现多条重复则停下询问我；未匹配则追加（无 plugins 字段则仅新增该字段）。
+- 写后立即 JSON.parse 校验；失败则立即从备份恢复并停止汇报。
+- 提示我重载/重启 OpenCode 生效；未经同意勿自行重启。
 
-第 5 步（验证 glob 后端）：
-- 让 OpenCode 执行一次测试 glob（例如 pattern "**/*.md"、path 为该仓库目录），检查：
-  a. 返回的文件确实匹配 pattern；
-  b. excludeDirs 生效（node_modules、.git、dist、build 下的结果被排除；若仓库内没有这些目录，可在汇报中说明“未覆盖到”）；
-  c. 若返回结果含 metadata.backend：为 "es" 说明走 Everything 成功；为 "builtin" 或 "fast-walk" 说明回退了，请提示我检查 es.exe 路径、Everything 索引/IPC 是否可用（es.exe 需要 Everything 客户端在运行，而非仅 -svc 服务），或改用 HTTP 后端；
-  d. 若不含 metadata 或无法读取，如实说明。
-- 权限拒绝（如我未授权的目录）应如实报错而不是回退绕过；这是正确行为，不要试图绕开。
+第 5 步（校验实际后端，防回退误判）：
+- 重载后调用一次 glob（如 pattern "**/*.md"、path 为仓库目录、limit 大于 0，如 20；limit: 0 会返回 backend: "none"）。
+- 逐项核对：
+  1. metadata.backend 严格等于期望值（默认 "ipc"；可选分支 "native"/"es"/"http"）。若为 "builtin" 或 "fast-walk"，说明发生回退，判定验收未通过。
+  2. metadata.fallbackReason 必须不存在；若存在，脱敏摘录并判未通过。
+  3. （可选辅助证据）若可读 stderr，确认出现 "[opencode-everything-glob] active: replaced 'glob' only (grep untouched); backend=..." 且无 "backend failed; using fallback="。
+  4. 核对 excludeDirs（若仓库内无 node_modules/dist/build 等，如实说明“未覆盖到”；注意 builtin 回退不应用 excludeDirs）。
+  5. 若缺少 metadata.backend 字段，必须汇报“实际后端待确认”（stderr 仅作可选辅助证据）；经我同意可临时将 options.fallback 改为 "error"（可配 "debug": true）重载复测以暴露故障，测完按我决定恢复 "builtin" 或保留 "error"。
+- 可选负向核对：allowExternalPaths 为 false 时，path: ".." 应直接报错而非回退绕过。
+- 注意：不要把 npm run bench:ipc 当作纯 ipc 验证（它会同时调用 es.exe）。
 
-第 6 步（汇报）：
-- 汇报：检测到的 Everything/es.exe/HTTP 状态；克隆或复用的提交；备份文件路径；opencode.json 中本插件条目的最终内容（脱敏）；JSON.parse 校验结果；测试 glob 的结果与 metadata.backend；是否需要我手动启用 Everything（HTTP Server 或 es.exe）及如何做；以及回退方法——从 plugins 数组删除本插件条目即可卸载，其他配置不受影响。
-- 若任何一步被拒绝或失败：列出已完成到哪一步、哪些文件被改动（应只有 opencode.json 和新增的备份）、如何从备份恢复，然后停止。
-
-再次强调：不改 Everything 防火墙/认证/系统服务，不读不打印任何凭据，权限拒绝不绕过，拒绝即停并汇报。
+第 6 步（汇报与回滚）：
+- 汇报：体检结果、仓库目录与构建产物路径、备份路径、幂等判定（新增/更新）、脱敏后的最终条目、JSON.parse 校验结果、测试 glob 的 metadata.backend / fallbackReason / skipped（仅 native）/ excludeDirs 覆盖与 stderr 状态、待确认项。
+- 回滚与卸载：配置异常用 opencode.json.bak-YYYYMMDD-HHMMSS 恢复；卸载仅需从 plugins 删除本插件条目并重载/重启 OpenCode，无 Everything 侧残留。
 ```
 
 ---
 
-## 附：回退与排错速查
+## 附：高频排错
 
 | 现象 | 处理 |
 |---|---|
-| 测试 glob 返回 `metadata.backend: "builtin"` | Everything 后端未就绪：确认 Everything 在运行且已建索引；`es.exe` 需要 Everything 客户端（GUI）运行而非仅 `-svc` 服务；核对 `esPath`、`esInstance` |
-| `es.exe` 退出码 7/8 | Everything 客户端或 IPC 不可用；先打开 Everything 客户端窗口再试 |
-| HTTP 401/403 | 你在 Everything HTTP Server 里设了认证；本插件不支持凭据，请自行改为空用户名/密码或仅绑定 `127.0.0.1` |
-| 想完全恢复原生 glob | 从 `plugins` 删除本插件条目并重载/重启 OpenCode |
-| `opencode.json` 写坏了 | 用第 4 步的时间戳备份 `opencode.json.bak-*` 恢复 |
+| `metadata.backend` 为 `builtin`/`fast-walk` 或带 `fallbackReason` | 已回退，未命中目标后端；查 `fallbackReason`/stderr 或临时设 `"fallback": "error"` 复现 |
+| `Everything IPC instance unavailable` | 确认 Everything 主程序（非仅 `-svc`）运行，且 `esInstance` 与实例名一致 |
+| 找不到 `everything-glob.exe` / `ENOENT` | 执行 `npm run build:native`；产物路径固定在 `native\target\release\everything-glob.exe` |
+| `auto` 跳过 `ipc` | `httpUrl`（含显式填默认补尾斜杠后）/`esPath`/`esInstance`/`esArgsPrefix` 任一非默认或缺少二进制均会跳过；改为显式 `"backend": "ipc"` |
+| `metadata.backend` 为 `none` | `limit` 传了 `0`，改为 `> 0` 重测 |
+| `es.exe` 退出码 `7`/`8` | Everything 主程序或 IPC 不可用（`9` 为无结果，视为空） |
+| HTTP `401`/`403` | 插件不支持凭据；勿削弱认证，改用 `ipc`/`es`/`native` |
+| 搜不到刚新建文件 | `ipc`/`es`/`http` 有索引延迟；需实时结果用 `"backend": "native"` |
+| 配置写坏 / 想卸载 | 用 `opencode.json.bak-YYYYMMDD-HHMMSS` 恢复；或从 `plugins` 删除本插件条目并重载 |
